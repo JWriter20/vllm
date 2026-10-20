@@ -51,6 +51,7 @@ from .interfaces import (
     is_attention_free,
     is_hybrid,
     requires_raw_input_tokens,
+    supports_aux_readout,
     supports_hc_sp,
     supports_kv_cache_grouping,
     supports_lora,
@@ -1045,6 +1046,16 @@ class _ModelInfo:
     speculator_config_class: str | None
     # Whether a draft model may reuse the target's input embedding under PP.
     may_use_target_embed: bool
+    # (name, width) pairs; a tuple so that _ModelInfo stays hashable.
+    aux_readout_dims: tuple[tuple[str, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        # The JSON model-info cache round-trips tuples as lists.
+        object.__setattr__(
+            self,
+            "aux_readout_dims",
+            tuple((str(n), int(w)) for n, w in self.aux_readout_dims),
+        )
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -1092,6 +1103,11 @@ class _ModelInfo:
                 else None
             ),
             may_use_target_embed=hasattr(model, "has_own_embed_tokens"),
+            aux_readout_dims=(
+                tuple(model.aux_readout_dims.items())
+                if supports_aux_readout(model)
+                else ()
+            ),
         )
 
 
