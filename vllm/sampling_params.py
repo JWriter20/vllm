@@ -3,6 +3,7 @@
 """Sampling parameters for text generation."""
 
 import copy
+import itertools
 import json as json_mod
 import math
 from dataclasses import field
@@ -435,6 +436,7 @@ class SamplingParams(
     # Set False by the generate endpoint in tokens mode: sample logprobs keep
     # no decoded token strings.
     _detokenize_logprobs: bool = True
+    _aux_readout_slices: list[tuple[str, int, int]] | None = None
 
     skip_reading_prefix_cache: bool | None = None
     thinking_token_budget: int | None = None
@@ -468,6 +470,11 @@ class SamplingParams(
     `CompletionOutput.last_hidden_states`, with the final output (so not with
     `output_kind=DELTA`). Requires the engine to be started with
     `enable_return_last_hidden_states=True`."""
+
+    aux_readouts: list[str] | None = None
+    """Names of the model's auxiliary readouts (`SupportsAuxReadout`) to return
+    in `CompletionOutput.aux_readouts`, one float32 row per generated token.
+    Requires `enable_aux_readouts=True`."""
 
     @staticmethod
     def from_optional(
@@ -980,6 +987,7 @@ class SamplingParams(
             )
         self._validate_allowed_token_ids(model_config)
         self._validate_last_hidden_states(model_config)
+        self._validate_aux_readouts(model_config)
         self._validate_structured_outputs(
             model_config, structured_outputs_config, tokenizer
         )
@@ -1269,6 +1277,41 @@ class SamplingParams(
                 parameter="output_kind",
                 value=self.output_kind.name,
             )
+
+    def _validate_aux_readouts(self, model_config: ModelConfig) -> None:
+        if self.aux_readouts is None:
+            return
+        if not model_config.enable_aux_readouts:
+            raise VLLMValidationError(
+                "aux_readouts requires the engine to be started with "
+                "enable_aux_readouts=True (--enable-aux-readouts).",
+                parameter="aux_readouts",
+                value=self.aux_readouts,
+            )
+        if self.output_kind == RequestOutputKind.DELTA:
+            raise VLLMValidationError(
+                "aux_readouts are returned with the final output only and do not "
+                "support output_kind=DELTA yet.",
+                parameter="output_kind",
+                value=self.output_kind.name,
+            )
+        declared = model_config.aux_readout_dims
+        unknown = [n for n in self.aux_readouts if n not in declared]
+        if (
+            not self.aux_readouts
+            or unknown
+            or len(set(self.aux_readouts)) != len(self.aux_readouts)
+        ):
+            raise VLLMValidationError(
+                f"aux_readouts must be a non-empty list of distinct names out of "
+                f"{sorted(declared)}; got {self.aux_readouts}.",
+                parameter="aux_readouts",
+                value=self.aux_readouts,
+            )
+        starts = dict(zip(declared, itertools.accumulate(declared.values(), initial=0)))
+        self._aux_readout_slices = [
+            (n, starts[n], starts[n] + declared[n]) for n in self.aux_readouts
+        ]
 
     def _validate_structured_outputs(
         self,
