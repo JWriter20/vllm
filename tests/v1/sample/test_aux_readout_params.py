@@ -175,7 +175,9 @@ def _readouts(head, asking, cu, logits_indices, width=2):
     )
     hidden = torch.arange(12.0).reshape(6, 2)
     compute = {
-        AUX_READOUTS: lambda rows: GPUModelRunner._compute_aux_readouts(runner, rows)
+        AUX_READOUTS: lambda rows, ids: GPUModelRunner._compute_aux_readouts(
+            runner, rows, ids
+        )
     }
     out = outputs.gather(hidden, batch, compute)
     return (out[AUX_READOUTS] if out else None), hidden

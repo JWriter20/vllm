@@ -78,7 +78,9 @@ class TokenOutputs:
         self,
         hidden_states: torch.Tensor,
         input_batch: "InputBatch",
-        compute: dict[str, Callable[[torch.Tensor], torch.Tensor]] | None = None,
+        compute: dict[str, Callable[[torch.Tensor, list[str]], torch.Tensor]]
+        | None = None,
+        observe: Callable[[str, torch.Tensor, torch.Tensor, int], None] | None = None,
     ) -> dict[str, dict[str, torch.Tensor]] | None:
         """Entry -> req_id -> [num_logits, width]: the rows of `hidden_states`
         that `sample` passed to `compute_logits`, for the scheduled requests
@@ -87,6 +89,21 @@ class TokenOutputs:
         before the next step can overwrite `hidden_states`."""
         if not any(self._req_ids.values()):
             return None
+        if observe is not None:
+            # Readouts of prompt positions: every prefill chunk of an asking
+            # request, before its last row is read below.
+            qsl = input_batch.query_start_loc_np
+            for i, req_id in enumerate(input_batch.req_ids):
+                if req_id in self._req_ids.get(AUX_READOUTS, ()) and (
+                    input_batch.is_prefilling_np[i]
+                ):
+                    a, b = int(qsl[i]), int(qsl[i + 1])
+                    observe(
+                        req_id,
+                        hidden_states[a:b],
+                        input_batch.input_ids[a:b],
+                        int(input_batch.num_computed_tokens_np[i]),
+                    )
         cu_num_logits = input_batch.cu_num_logits_np
         out: dict[str, dict[str, torch.Tensor]] = {}
         for name, req_ids in self._req_ids.items():
@@ -100,7 +117,7 @@ class TokenOutputs:
             rows = torch.cat([input_batch.logits_indices[a:b] for _, a, b in asking])
             values = hidden_states[rows]
             if compute is not None and name in compute:
-                values = compute[name](values)
+                values = compute[name](values, [req_id for req_id, _, _ in asking])
             out[name] = dict(
                 zip(
                     (req_id for req_id, _, _ in asking),

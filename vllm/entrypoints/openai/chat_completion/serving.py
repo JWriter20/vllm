@@ -1089,6 +1089,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     else None
                 ),
                 routed_experts=routed_experts_b64,
+                aux_readouts=(
+                    {k: v.tolist() for k, v in output.aux_readouts.items()}
+                    if output.aux_readouts
+                    else None
+                ),
                 weight_versions=(
                     output.weight_versions if request.return_weight_versions else None
                 ),

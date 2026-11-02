@@ -165,6 +165,8 @@ class ChatCompletionResponseChoice(OpenAIBaseModel):
     routed_experts: str | None = None
     # Contiguous weight version spans over output-token indexes.
     weight_versions: list[WeightVersionSpan] | None = None
+    # name -> one float32 row per generated token (`aux_readouts` request field).
+    aux_readouts: dict[str, list[list[float]]] | None = None
 
 
 class ChatCompletionResponse(OpenAIBaseModel):
@@ -537,6 +539,13 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    aux_readouts: list[str] | None = Field(
+        default=None,
+        description=(
+            "Names of the model's auxiliary readouts to return with each "
+            "choice (`--enable-aux-readouts`); non-streaming only."
+        ),
+    )
     cache_salt: str | None = Field(
         default=None,
         min_length=1,
@@ -803,7 +812,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params
-        return SamplingParams.from_optional(
+        params = SamplingParams.from_optional(
             n=self.n,
             **sampling_params,
             watermarking=self.watermarking,
@@ -837,6 +846,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
             repetition_detection=self.repetition_detection,
             routed_experts_prompt_start=self.routed_experts_prompt_start,
         )
+        params.aux_readouts = self.aux_readouts
+        return params
 
     @model_validator(mode="before")
     @classmethod

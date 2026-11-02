@@ -59,7 +59,7 @@ def test_a_request_gets_only_the_entries_it_asked_for():
     outputs = TokenOutputs([LAST_HIDDEN_STATES, AUX_READOUTS])
     outputs.add_request("r0", _params(True))
     outputs.add_request("r1", _params(False, ["decision"]))
-    out = _asked(outputs.gather(hidden, batch, {AUX_READOUTS: lambda rows: rows * 2}))
+    out = _asked(outputs.gather(hidden, batch, {AUX_READOUTS: lambda rows, _req_ids: rows * 2}))
     assert list(out[LAST_HIDDEN_STATES]) == ["r0"]
     assert list(out[AUX_READOUTS]) == ["r1"]
     assert torch.equal(out[AUX_READOUTS]["r1"], hidden[[4]] * 2)
@@ -115,7 +115,7 @@ def test_a_compute_function_is_applied_once_to_all_the_asking_rows():
     batch = _batch([1, 2], [1, 4, 5])
     seen = []
 
-    def compute(rows: torch.Tensor) -> torch.Tensor:
+    def compute(rows: torch.Tensor, _req_ids: list[str]) -> torch.Tensor:
         seen.append(rows.shape)
         return rows.sum(dim=1, keepdim=True)
 
@@ -128,3 +128,39 @@ def test_a_compute_function_is_applied_once_to_all_the_asking_rows():
     assert seen == [(3, 2)]
     assert torch.equal(rows["r0"], hidden[[1]].sum(dim=1, keepdim=True))
     assert torch.equal(rows["r1"], hidden[[4, 5]].sum(dim=1, keepdim=True))
+
+
+def test_a_prompt_readout_sees_every_prefill_chunk_then_its_request_ids():
+    # Step 1: r0 prefills tokens 0-2 of 5 (no logits row), r1 decodes; step 2: r0
+    # finishes its prompt. A readout of prompt positions needs both chunks of r0
+    # and nothing of r1, then the ids of the rows it is asked to read.
+    hidden = torch.arange(8, dtype=torch.float32).view(4, 2)
+    seen, read = [], []
+
+    def observe(req_id, h, ids, start):
+        seen.append((req_id, h.clone(), ids.tolist(), start))
+
+    def compute(rows, req_ids):
+        read.append(req_ids)
+        return rows[:, :1]
+
+    def step(num_logits, logits_indices, qsl, prefilling, computed, ids):
+        batch = _batch(num_logits, logits_indices)
+        batch.query_start_loc_np = np.array(qsl)
+        batch.is_prefilling_np = np.array(prefilling)
+        batch.num_computed_tokens_np = np.array(computed)
+        batch.input_ids = torch.tensor(ids)
+        return outputs.gather(hidden, batch, {AUX_READOUTS: compute}, observe)
+
+    outputs = TokenOutputs([AUX_READOUTS])
+    outputs.add_request("r0", _params(False, ["decision"]))
+    outputs.add_request("r1", _params(False))
+    assert step([0, 1], [3], [0, 3, 4], [True, False], [0, 7], [10, 11, 12, 99]) is None
+    out = step([1, 1], [1, 2], [0, 2, 3], [True, False], [3, 8], [13, 14, 98, 0])
+    assert [(r, ids, start) for r, _, ids, start in seen] == [
+        ("r0", [10, 11, 12], 0),
+        ("r0", [13, 14], 3),
+    ]
+    assert torch.equal(seen[0][1], hidden[0:3]) and torch.equal(seen[1][1], hidden[0:2])
+    assert read == [["r0"]]
+    assert torch.equal(_asked(out)[AUX_READOUTS]["r0"], hidden[[1], :1])

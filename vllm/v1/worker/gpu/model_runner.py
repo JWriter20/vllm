@@ -1301,6 +1301,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.prompt_logprobs_worker.remove_request(req_id)
         if self.token_outputs is not None:
             self.token_outputs.remove_request(req_id)
+            if hasattr(self.model, "release_aux_prompt"):
+                self.model.release_aux_prompt(req_id)
         self.lora_state.remove_request(req_id)
         return True
 
@@ -2320,11 +2322,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )[: input_batch.num_tokens]
         return None
 
-    def _compute_aux_readouts(self, rows: torch.Tensor) -> torch.Tensor:
+    def _compute_aux_readouts(
+        self, rows: torch.Tensor, req_ids: list[str]
+    ) -> torch.Tensor:
         """The model's readouts of `rows` ([n, hidden_size], the rows that
-        `compute_logits` reads), as [n, sum(aux_readout_dims)] float32."""
+        `compute_logits` reads), as [n, sum(aux_readout_dims)] float32.
+        A model that reads prompt positions (`observe_aux_prompt`) also gets
+        the requests the rows belong to."""
         model = cast(SupportsAuxReadout, self.model)
-        readouts = model.compute_aux_readouts(rows)
+        readouts = (
+            model.compute_aux_readouts(rows, req_ids)
+            if hasattr(model, "observe_aux_prompt")
+            else model.compute_aux_readouts(rows)
+        )
         expected = (rows.shape[0], self.aux_readout_width)
         if tuple(readouts.shape) != expected:
             raise ValueError(
@@ -2429,7 +2439,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
         if self.token_outputs is not None:
             model_runner_output.token_outputs = self.token_outputs.gather(
-                hidden_states, input_batch, {AUX_READOUTS: self._compute_aux_readouts}
+                hidden_states,
+                input_batch,
+                {AUX_READOUTS: self._compute_aux_readouts},
+                getattr(self.model, "observe_aux_prompt", None),
             )
         pending_aux_output = None
         if self.aux_output_connector is not None:
