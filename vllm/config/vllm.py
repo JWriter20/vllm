@@ -1520,10 +1520,8 @@ class VllmConfig:
         model_config = self.model_config
         if model_config is None or not model_config.enable_aux_readouts:
             return
-        # Only Model Runner V2 computes readouts; the restrictions below are
-        # configurations it has not been validated with yet.
-        if not self.use_v2_model_runner:
-            raise ValueError("enable_aux_readouts requires Model Runner V2")
+        # The restrictions below are configurations the feature has not been
+        # validated with yet.
         if model_config.runner_type != "generate" or model_config.is_diffusion:
             raise ValueError(
                 "enable_aux_readouts only supports autoregressive generation models"

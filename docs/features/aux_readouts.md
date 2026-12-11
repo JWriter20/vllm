@@ -4,7 +4,7 @@ A model can declare *auxiliary readouts*: small float32 outputs, such as an
 N-way decision head, computed from the same hidden states that generation
 samples from. A request asks for them by name, and they come back with its
 completion. Other requests in the same batch are not affected, and no readout
-work is done when no scheduled request asks. Model Runner V2 only.
+work is done when no scheduled request asks.
 
 ## Model side
 

@@ -125,7 +125,6 @@ def _vllm_config(**parallel):
     )
     return SimpleNamespace(
         model_config=model_config,
-        use_v2_model_runner=True,
         speculative_config=None,
         parallel_config=SimpleNamespace(**(sizes | parallel)),
     )
