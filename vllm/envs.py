@@ -199,6 +199,9 @@ if TYPE_CHECKING:
     VLLM_USE_STANDALONE_COMPILE: bool = True
     VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME: bool = False
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
+    VLLM_KV_CACHE_MARGIN_GIB: float | None = None
+    VLLM_SCHED_HOL_SKIP: int = 0
+    VLLM_SCHED_HOL_SKIP_MAX_AGE_S: float = 5.0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
@@ -803,6 +806,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_CUDAGRAPH_WARMUP_ONCE_PER_REGIME", "0") == "1"
     ),
     # Experimental: breakable cudagraph does not rely on torch.compile
+    # Fixed extensible-KV-cache sizing margin in GiB, replacing the default
+    # max(1 GiB, 0.75 x transient peak). Unset keeps the default.
+    "VLLM_KV_CACHE_MARGIN_GIB": lambda: (
+        float(os.environ["VLLM_KV_CACHE_MARGIN_GIB"])
+        if os.environ.get("VLLM_KV_CACHE_MARGIN_GIB")
+        else None
+    ),
+    # Waiting requests per step that may pass a head-of-queue request that
+    # does not fit in the free KV blocks. 0 keeps strict queue order.
+    "VLLM_SCHED_HOL_SKIP": lambda: int(os.environ.get("VLLM_SCHED_HOL_SKIP", "0")),
+    # A blocked head that has waited longer than this is not passed.
+    "VLLM_SCHED_HOL_SKIP_MAX_AGE_S": lambda: float(
+        os.environ.get("VLLM_SCHED_HOL_SKIP_MAX_AGE_S", "5")
+    ),
     "VLLM_USE_BREAKABLE_CUDAGRAPH": lambda: (
         os.environ.get("VLLM_USE_BREAKABLE_CUDAGRAPH", "0") == "1"
     ),

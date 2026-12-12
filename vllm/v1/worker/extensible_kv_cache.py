@@ -73,8 +73,16 @@ logger = init_logger(__name__)
 # the allocator could serve it, and adversarial workloads reached up to 45%.
 # ROCr also maps kernel scratch outside the allocator when a kernel first needs
 # it, so ROCm keeps a larger floor.
+import vllm.envs as envs  # noqa: E402
+
 KV_CACHE_MARGIN_FLOOR_BYTES = (2 if current_platform.is_rocm() else 1) << 30
 KV_CACHE_MARGIN_FRACTION = 0.75
+# Deployment override: a fixed margin in GiB, replacing both the floor and the
+# fraction. For a single-model card whose transient high-water mark has been
+# measured under load (see vllm.envs.VLLM_KV_CACHE_MARGIN_GIB).
+if envs.VLLM_KV_CACHE_MARGIN_GIB is not None:
+    KV_CACHE_MARGIN_FLOOR_BYTES = int(envs.VLLM_KV_CACHE_MARGIN_GIB * (1 << 30))
+    KV_CACHE_MARGIN_FRACTION = 0.0
 # Part of the margin kept for allocations outside torch's caching allocator
 # (kernel scratch, NCCL/RCCL buffers, lazily loaded code objects); the
 # allocator is capped to leave it free. The rest absorbs torch's fragmentation,

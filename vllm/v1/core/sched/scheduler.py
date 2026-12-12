@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
 import time
+
+import vllm.envs as envs  # noqa: E402
 from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
@@ -1122,6 +1124,9 @@ class Scheduler(SchedulerInterface):
             step_skipped_waiting: deque[Request] = deque()
             step_skipped_kv_holding: deque[Request] = deque()
             step_skipped_async_kv: deque[Request] = deque()
+            # Waiting requests this step may still pass when the head of the
+            # queue does not fit in the free KV blocks (VLLM_SCHED_HOL_SKIP).
+            hol_skips_left = envs.VLLM_SCHED_HOL_SKIP
             # Async loads started this step: newer than any block-holder.
             step_started_kv_loads: list[Request] = []
 
@@ -1606,6 +1611,19 @@ class Scheduler(SchedulerInterface):
                     if request.has_encoder_inputs and not self.is_encoder_decoder:
                         self.encoder_cache_manager.free(request)
                     stopped_on_kv = True
+                    if (
+                        hol_skips_left > 0
+                        and request_queue is self.waiting
+                        and not load_kv_async
+                        and time.time() - request.arrival_time
+                        < envs.VLLM_SCHED_HOL_SKIP_MAX_AGE_S
+                    ):
+                        # A smaller request behind it may fit in the blocks
+                        # that are free now. A head that has waited past the
+                        # age cap keeps its place, so freed blocks reach it.
+                        hol_skips_left -= 1
+                        skip_request(request_queue)
+                        continue
                     break
 
                 # KVTransfer: the connector uses this info to determine
