@@ -66,6 +66,9 @@ class LoRAConfig:
     """Data type for LoRA. If auto, will default to base model dtype."""
     target_modules: list[str] | None = None
     """Restrict LoRA to specific module suffixes (e.g., ["o_proj", "qkv_proj"]).
+    An entry "re:<pattern>" matches full runtime module names with re.fullmatch
+    (e.g. "re:.*[.]layers[.]3[0-9][.]self_attn[.]o_proj"), so layers that no
+    adapter targets get no LoRA kernels.
     An explicit list takes precedence over `enable_lora_embedding_modules`."""
     enable_embedding_modules: bool = False
     """Enable LoRA on input embeddings and `lm_head` alongside the default

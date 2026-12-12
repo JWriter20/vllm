@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 import os
+import re
 from typing import TYPE_CHECKING
 
 from huggingface_hub.utils import HfHubHTTPError, HFValidationError
@@ -304,6 +306,11 @@ def is_supported_lora_module(
     )
 
 
+@functools.lru_cache(maxsize=64)
+def _target_regex(entry: str) -> "re.Pattern[str]":
+    return re.compile(entry[3:])
+
+
 def is_in_target_modules(
     module_name: str,
     target_modules: list[str] | None,
@@ -327,6 +334,14 @@ def is_in_target_modules(
 
     """
     if target_modules is None:
+        return True
+    # Entries of the form "re:<pattern>" match the full runtime module name
+    # with re.fullmatch (e.g. to wrap only the layers an adapter targets).
+    if any(
+        _target_regex(t).fullmatch(module_name)
+        for t in target_modules
+        if t.startswith("re:")
+    ):
         return True
     target_module_set = set(target_modules)
     module_suffix = module_name.split(".")[-1]
