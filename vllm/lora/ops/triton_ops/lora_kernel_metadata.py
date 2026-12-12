@@ -104,6 +104,13 @@ class LoRAKernelMeta:
         self.no_lora_flag_cpu.fill_(False)
         self.num_active_loras_cpu.fill_(0)
 
+    def _h2d_source(self, tensor: torch.Tensor) -> torch.Tensor:
+        """A CPU source for a copy to a CUDA buffer is pinned: a copy from
+        pageable memory synchronizes the stream, a pinned one does not."""
+        if tensor.device.type == "cpu" and self.token_lora_mapping.is_cuda:
+            return tensor.pin_memory()
+        return tensor
+
     def prepare_tensors(self, token_lora_mapping: torch.Tensor) -> None:
         """Prepare kernel metadata tensors for the current forward pass.
 
@@ -122,7 +129,7 @@ class LoRAKernelMeta:
 
         # copy token lora mapping
         self.token_lora_mapping[:num_tokens].copy_(
-            token_lora_mapping, non_blocking=True
+            self._h2d_source(token_lora_mapping), non_blocking=True
         )
 
         if no_lora:
@@ -135,16 +142,18 @@ class LoRAKernelMeta:
         )
         # start gpu transfer
         self.token_indices_sorted_by_lora_ids[:num_tokens].copy_(
-            token_indices_sorted_by_lora_ids, non_blocking=True
+            self._h2d_source(token_indices_sorted_by_lora_ids), non_blocking=True
         )
 
         # active_lora_ids, num_tokens_per_lora
         lora_ids, num_tokens_per_lora = torch.unique(
             token_lora_mapping, sorted=True, return_counts=True
         )
-        self.active_lora_ids[: lora_ids.size(0)].copy_(lora_ids, non_blocking=True)
+        self.active_lora_ids[: lora_ids.size(0)].copy_(
+            self._h2d_source(lora_ids), non_blocking=True
+        )
         self.num_tokens_per_lora[: num_tokens_per_lora.size(0)].copy_(
-            num_tokens_per_lora, non_blocking=True
+            self._h2d_source(num_tokens_per_lora), non_blocking=True
         )
 
         num_active_loras = lora_ids.size(0)
