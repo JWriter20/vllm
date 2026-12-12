@@ -201,6 +201,7 @@ if TYPE_CHECKING:
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_KV_CACHE_MARGIN_GIB: float | None = None
     VLLM_SCHED_HOL_SKIP: int = 0
+    VLLM_LORA_CPU_METADATA: bool = False
     VLLM_SCHED_HOL_SKIP_MAX_AGE_S: float = 5.0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
@@ -812,6 +813,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         float(os.environ["VLLM_KV_CACHE_MARGIN_GIB"])
         if os.environ.get("VLLM_KV_CACHE_MARGIN_GIB")
         else None
+    ),
+    # Build the per-step LoRA kernel metadata from the CPU-side mapping, so
+    # that preparing a step does not wait for the previous step on the GPU.
+    "VLLM_LORA_CPU_METADATA": lambda: (
+        os.environ.get("VLLM_LORA_CPU_METADATA", "0") == "1"
     ),
     # Waiting requests per step that may pass a head-of-queue request that
     # does not fit in the free KV blocks. 0 keeps strict queue order.

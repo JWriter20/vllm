@@ -10,6 +10,7 @@ from typing import Any, final
 
 import torch
 
+import vllm.envs as envs
 from vllm.lora.layers import LoRAMapping
 from vllm.lora.ops.torch_ops import lora_grouped_linear as lora_grouped_linear_torch
 from vllm.lora.utils import get_captured_lora_counts
@@ -88,6 +89,27 @@ class PunicaWrapperGPU(PunicaWrapperBase):
     ):
         self.is_prefill = mapping.is_prefill
         self._update_base_metadata(mapping, lora_index_to_id, max_loras)
+
+        if envs.VLLM_LORA_CPU_METADATA:
+            # Same values as the device tensors convert_mapping filled, built
+            # on the CPU: torch.all/sort/unique then run there, and the
+            # results reach the device by copy without reading it back.
+            lora_id_to_index = {
+                lora_id: index
+                for index, lora_id in enumerate(lora_index_to_id)
+                if lora_id is not None
+            }
+            token_indices = torch.tensor(
+                [lora_id_to_index[x] if x > 0 else -1 for x in mapping.index_mapping],
+                dtype=torch.long,
+            )
+            sampler_indices = torch.tensor(
+                [lora_id_to_index[x] if x > 0 else -1 for x in mapping.prompt_mapping],
+                dtype=torch.long,
+            )
+            self.token_mapping_meta.prepare_tensors(token_indices)
+            self.prompt_mapping_meta.prepare_tensors(sampler_indices)
+            return
 
         # TODO avoid gpu<->cpu sync here
         with gpu_sync_allowed():
