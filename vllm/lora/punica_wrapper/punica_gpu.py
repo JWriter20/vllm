@@ -27,6 +27,10 @@ if HAS_TRITON:
         lora_grouped_linear,
         lora_shrink,
     )
+    from vllm.lora.ops.triton_ops.lora_fused_decode_op import (
+        lora_fused_small,
+        lora_fused_small_supported,
+    )
 
 from vllm import _custom_ops as ops
 
@@ -274,6 +278,25 @@ class PunicaWrapperGPU(PunicaWrapperBase):
             "To minimize overhead, the buffer should be created by "
             ".add_lora_linear() instead of being passed in."
         )
+        if envs.VLLM_LORA_FUSED_SMALL and lora_fused_small_supported(
+            x, lora_a_stacked, lora_b_stacked
+        ) and y.is_contiguous():
+            x = x.reshape(-1, x.shape[-1])
+            meta = self.token_mapping_meta.meta_args(
+                x.size(0), self.lora_config.specialize_active_lora
+            )
+            lora_fused_small(
+                y,
+                x,
+                list(lora_a_stacked),
+                list(lora_b_stacked),
+                meta[0],
+                meta[5],
+                scale,
+                0,
+                kwargs.get("add_inputs", True),
+            )
+            return
         r = lora_b_stacked[0].size(-1)
         # We set the buffer to be float32 by default, refer to:
         # https://github.com/triton-lang/triton/issues/1387
