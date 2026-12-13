@@ -1550,7 +1550,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         norm = self.norm
         if (
-            norm.activation == "silu"
+            norm.activation in ("silu", "sigmoid")
             and norm.norm_before_gate
             and norm.bias is None
             and norm.weight.numel() == core_attn_out.shape[-1]
@@ -1562,6 +1562,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 z=z.flatten(-2),
                 norm_weight=norm.weight,
                 eps=norm.eps,
+                gate=norm.activation,
             )
             if output is not None:
                 return output
@@ -1645,7 +1646,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Part 1: Input Projection
         # ============================================================
         qkvz_in = hidden_states if qkvz_input is None else qkvz_input
-        if self._ba_stream is None:
+        fused = None
+        if envs.VLLM_GDN_FUSED_BA_PROJ and qkvz_input is None:
+            # in_proj_ba as extra rows of the qkvz GEMV: Marlin's W8A16
+            # precision, only the fp32 summation order differs.
+            fused = fused_mxfp8_linear(
+                self.in_proj_qkvz, hidden_states, extra_linear=self.in_proj_ba
+            )
+        if fused is not None:
+            mixed_qkvz, ba = fused
+        elif self._ba_stream is None:
             mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
             ba, _ = self.in_proj_ba(hidden_states)
         else:

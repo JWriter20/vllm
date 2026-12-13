@@ -18,10 +18,6 @@ from vllm.model_executor.kernels.linear.mxfp8.triton_gemv import fused_mxfp8_lin
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
-from vllm.model_executor.layers.linear import (
-    ReplicatedLinear,
-    UnquantizedLinearMethod,
-)
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -203,14 +199,6 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
                 None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
             )
             self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
-            gate = self.shared_expert.expert_gate
-            self._fuse_shared_gate = (
-                envs.VLLM_QWEN4_FUSED_SHARED_GATE
-                and isinstance(gate, ReplicatedLinear)
-                and isinstance(gate.quant_method, UnquantizedLinearMethod)
-                and gate.bias is None
-                and gate.weight.dtype == torch.bfloat16
-            )
         if self.replicate_shared_expert and not self.is_sequence_parallel:
             # Reduce routed outputs before adding replicated shared outputs.
             # SP then slices the result to avoid summing shared outputs again via RS.
@@ -240,11 +228,11 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         mlp = self.shared_expert
         assert mlp is not None and mlp.expert_gate is not None
         fused = None
-        if self._fuse_shared_gate:
-            # The gate logit rides along as one extra program of gate_up's
-            # GEMV; only its fp32 summation order differs from the cuBLAS GEMV.
+        if envs.VLLM_QWEN4_FUSED_SHARED_GATE:
+            # The gate logit rides along in gate_up's GEMV; only its fp32
+            # summation order differs from the cuBLAS GEMV.
             fused = fused_mxfp8_linear(
-                mlp.gate_up_proj, x, extra_weight=mlp.expert_gate.weight
+                mlp.gate_up_proj, x, extra_linear=mlp.expert_gate
             )
         if fused is not None:
             gate_up, gate = fused

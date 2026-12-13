@@ -206,6 +206,7 @@ if TYPE_CHECKING:
     VLLM_MXFP8_SMALL_M_GEMV: bool = False
     VLLM_MXFP8_GEMV_CONFIGS: str | None = None
     VLLM_QWEN4_FUSED_SHARED_GATE: bool = False
+    VLLM_GDN_FUSED_BA_PROJ: bool = False
     VLLM_SCHED_HOL_SKIP_MAX_AGE_S: float = 5.0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
@@ -840,6 +841,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # summation order versus the cuBLAS GEMV.
     "VLLM_QWEN4_FUSED_SHARED_GATE": lambda: (
         os.environ.get("VLLM_QWEN4_FUSED_SHARED_GATE", "0") == "1"
+    ),
+    # GDN: compute a small (Marlin MXFP8) in_proj_ba inside the in_proj_qkvz
+    # MXFP8 GEMV (needs VLLM_MXFP8_SMALL_M_GEMV). Same W8A16 precision as
+    # Marlin; the fp32 summation order differs.
+    "VLLM_GDN_FUSED_BA_PROJ": lambda: (
+        os.environ.get("VLLM_GDN_FUSED_BA_PROJ", "0") == "1"
     ),
     # Waiting requests per step that may pass a head-of-queue request that
     # does not fit in the free KV blocks. 0 keeps strict queue order.

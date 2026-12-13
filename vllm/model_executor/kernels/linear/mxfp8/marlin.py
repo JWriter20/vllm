@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     MXFP8_BLOCK_SIZE,
 )
@@ -13,6 +14,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
+from .triton_gemv import MAX_EXTRA_ROWS
 
 
 class MarlinMxfp8LinearKernel(Mxfp8LinearKernel):
@@ -64,6 +66,14 @@ class MarlinMxfp8LinearKernel(Mxfp8LinearKernel):
             prepare_mxfp8_layer_for_marlin,
         )
 
+        n, k = layer.output_size_per_partition, layer.input_size_per_partition
+        if envs.VLLM_MXFP8_SMALL_M_GEMV and n <= MAX_EXTRA_ROWS:
+            # Kept for the small-M GEMV, which computes small layers as extra
+            # W8A16 rows next to a neighbouring MXFP8 GEMM.
+            layer.mxfp8_w8a16 = (
+                layer.weight.data[:n].contiguous(),
+                layer.weight_scale.data[:n, : k // 32].contiguous(),
+            )
         prepare_mxfp8_layer_for_marlin(layer)
 
     def apply_weights(

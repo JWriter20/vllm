@@ -12,9 +12,9 @@ FlashInfer's `mxfp8_quantize`) and feeds them with the CUTLASS weight layout
 Optional prologues build the activation from other tensors first, fusing the
 op that produced it:
 
-- gated RMSNorm (`norm_weight`, `z`): `x = rmsnorm_per_group(core) * w *
-  silu(z)` rounded once to the activation dtype, as `layer_norm_fwd_kernel`
-  computes it for the GDN output norm.
+- gated RMSNorm (`norm_weight`, `z`, `gate`): `x = rmsnorm_per_group(core) *
+  w * act(z)`, act SiLU or sigmoid, rounded once to the activation dtype as
+  `layer_norm_fwd_kernel` computes it for the GDN output norm.
 - SwiGLU (`silu_mul`): `x = silu(gate) * up` as vLLM's `silu_and_mul`.
 """
 
@@ -27,6 +27,8 @@ from vllm.triton_utils import tl, triton
 
 # Rows served by one MMA tile; larger batches use the GEMM.
 MAX_M = 16
+# Largest layer computed as extra rows next to another GEMV.
+MAX_EXTRA_ROWS = 256
 
 
 def use_small_m_gemv(x: torch.Tensor, k: int) -> bool:
@@ -41,25 +43,32 @@ def use_small_m_gemv(x: torch.Tensor, k: int) -> bool:
 
 
 def fused_mxfp8_linear(
-    linear: torch.nn.Module, x: torch.Tensor, **prologue
-) -> torch.Tensor | None:
+    linear: torch.nn.Module,
+    x: torch.Tensor,
+    extra_linear: torch.nn.Module | None = None,
+    **prologue,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | None:
     """`linear(prologue(x))` as one GEMV when `linear` is a plain (no LoRA,
     no bias, unsharded) FlashInfer CUTLASS MXFP8 layer and `x` is small;
-    else None. `prologue` takes the `mxfp8_gemv` prologue arguments."""
-    from vllm.model_executor.layers.linear import LinearBase
-
+    else None. `prologue` takes the `mxfp8_gemv` prologue arguments. With
+    `extra_linear` (a plain BF16 or Marlin MXFP8 layer of the same input),
+    returns `(linear(x), extra_linear(x))` from the same launch, or None."""
     from .flashinfer import FlashInferCutlassMxfp8LinearKernel
 
     kernel = getattr(getattr(linear, "quant_method", None), "kernel", None)
     if not (
-        isinstance(linear, LinearBase)
+        _is_plain(linear)
         and isinstance(kernel, FlashInferCutlassMxfp8LinearKernel)
-        and linear.bias is None
-        and linear.tp_size == 1
         and x.dim() == 2
         and use_small_m_gemv(x, linear.weight.shape[1])
     ):
         return None
+    extra = {}
+    if extra_linear is not None:
+        extra_weights = _extra_weights(extra_linear)
+        if extra_weights is None:
+            return None
+        extra["extra_weight"], extra["extra_scale"] = extra_weights
     return mxfp8_gemv(
         x,
         linear.weight,
@@ -67,7 +76,30 @@ def fused_mxfp8_linear(
         linear.output_size_per_partition,
         linear.params_dtype,
         **prologue,
+        **extra,
     )
+
+
+def _is_plain(linear: torch.nn.Module) -> bool:
+    from vllm.model_executor.layers.linear import LinearBase
+
+    return (
+        isinstance(linear, LinearBase) and linear.bias is None and linear.tp_size == 1
+    )
+
+
+def _extra_weights(
+    linear: torch.nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """(weight, E8M0 scale or None) of a layer the extra rows can compute."""
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    if not _is_plain(linear):
+        return None
+    if isinstance(linear.quant_method, UnquantizedLinearMethod):
+        weight = linear.weight
+        return (weight, None) if weight.dtype == torch.bfloat16 else None
+    return getattr(linear, "mxfp8_w8a16", None)
 
 
 @triton.jit
@@ -109,7 +141,7 @@ def _activation(
     m2 = mask_m[:, None]
     if PROLOGUE == 0:
         return tl.load(ptrs, m2, 0.0).to(tl.float32)
-    elif PROLOGUE == 1:
+    elif PROLOGUE == 1 or PROLOGUE == 3:
         NG: tl.constexpr = BLOCK_K // GROUP
         offs_g = tl.arange(0, NG)
         offs_e = tl.arange(0, GROUP)
@@ -130,7 +162,8 @@ def _activation(
         z = tl.load(z_ptr + zoff, mask_m[:, None, None], 0.0).to(tl.float32)
         w = tl.load(nw_ptr + offs_e).to(tl.float32)
         y = x * rstd[:, :, None] * w[None, None, :]
-        y = y * (z * tl.sigmoid(z))
+        gate = z * tl.sigmoid(z) if PROLOGUE == 1 else tl.sigmoid(z)
+        y = y * gate
         y = y.to(x_ptr.dtype.element_ty).to(tl.float32)
         return tl.reshape(y, [BLOCK_M, BLOCK_K])
     else:
@@ -143,36 +176,47 @@ def _activation(
 
 
 @triton.jit
-def _bf16_rows(
+def _extra_rows(
     x_ptr,
     w_ptr,
+    ws_ptr,
     out_ptr,
     stride_xm,
     offs_m,
     mask_m,
+    r0,
     R,
     K: tl.constexpr,
-    R_PAD: tl.constexpr,
+    EXTRA_SCALED: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
-    """`out[m, :R] = x[m] @ w[:R].T` for a few BF16 rows, fp32 accumulation."""
-    offs_r = tl.arange(0, R_PAD)
-    acc = tl.zeros([BLOCK_M, R_PAD], dtype=tl.float32)
+    """`out[m, r0:r0+16] = x[m] @ w[r0:r0+16].T` on the BF16 MMA with fp32
+    accumulation, for BF16 `w` or (EXTRA_SCALED) E4M3 `w` with row-major E8M0
+    scales `ws` [R, K // 32], dequantized exactly to BF16 (W8A16)."""
+    NB: tl.constexpr = BLOCK_K // 32
+    offs_r = r0 + tl.arange(0, 16)
+    mask_r = offs_r < R
+    acc = tl.zeros([BLOCK_M, 16], dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         offs_k = k0 + tl.arange(0, BLOCK_K)
         x = tl.load(
             x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :], mask_m[:, None], 0.0
         )
-        w = tl.load(
-            w_ptr + offs_r[:, None] * K + offs_k[None, :], (offs_r < R)[:, None]
-        )
-        prod = x.to(tl.float32)[:, None, :] * w.to(tl.float32)[None, :, :]
-        acc += tl.sum(prod, axis=2)
+        w = tl.load(w_ptr + offs_k[:, None] + offs_r[None, :] * K, mask_r[None, :], 0.0)
+        if EXTRA_SCALED:
+            c = k0 // 32 + tl.arange(0, NB)
+            e = tl.load(
+                ws_ptr + offs_r[None, :] * (K // 32) + c[:, None], mask_r[None, :], 127
+            )
+            w3 = tl.reshape(w.to(tl.float32), [NB, 32, 16])
+            w3 = w3 * _pow2(e.to(tl.int32))[:, None, :]
+            w = tl.reshape(w3, [BLOCK_K, 16]).to(tl.bfloat16)
+        acc = tl.dot(x, w, acc)
     tl.store(
         out_ptr + offs_m[:, None] * R + offs_r[None, :],
         acc.to(out_ptr.dtype.element_ty),
-        mask_m[:, None] & (offs_r < R)[None, :],
+        mask_m[:, None] & mask_r[None, :],
     )
 
 
@@ -185,6 +229,7 @@ def _mxfp8_gemv_kernel(
     ws_ptr,
     out_ptr,
     extra_w_ptr,
+    extra_ws_ptr,
     extra_out_ptr,
     M,
     N,
@@ -197,27 +242,30 @@ def _mxfp8_gemv_kernel(
     KT: tl.constexpr,
     PROLOGUE: tl.constexpr,
     GROUP: tl.constexpr,
-    R_PAD: tl.constexpr,
+    EXTRA_SCALED: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     NB: tl.constexpr = BLOCK_K // 32
-    # With extra rows, program 0 computes them so they never trail a wave.
-    pid_n = tl.program_id(0) - tl.minimum(R, 1)
     offs_m = tl.arange(0, BLOCK_M)
     mask_m = offs_m < M
+    # The extra rows take the first programs so they never trail a wave.
+    n_extra = tl.cdiv(R, 16)
+    pid_n = tl.program_id(0) - n_extra
     if pid_n < 0:
-        _bf16_rows(
+        _extra_rows(
             x_ptr,
             extra_w_ptr,
+            extra_ws_ptr,
             extra_out_ptr,
             stride_xm,
             offs_m,
             mask_m,
+            tl.program_id(0) * 16,
             R,
             K,
-            R_PAD,
+            EXTRA_SCALED,
             BLOCK_M,
             BLOCK_K,
         )
@@ -329,8 +377,10 @@ def mxfp8_gemv(
     z: torch.Tensor | None = None,
     norm_weight: torch.Tensor | None = None,
     eps: float = 0.0,
+    gate: str = "silu",
     silu_mul: bool = False,
     extra_weight: torch.Tensor | None = None,
+    extra_scale: torch.Tensor | None = None,
     config: tuple[int, int, int, int] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """`out[m, :n_out] = quant(prologue(x))[m] @ dequant(weight).T`.
@@ -338,9 +388,11 @@ def mxfp8_gemv(
     `weight` is [N_padded, K] E4M3 with the F8_128x4 swizzled E8M0 scales of
     the FlashInfer CUTLASS kernel. With `silu_mul`, `x` is [M, 2K] gate/up.
     With `norm_weight` ([group]), `x` and `z` are [M, K] and the gated RMSNorm
-    over groups of `norm_weight.numel()` columns is applied first.
-    With `extra_weight` ([R, K] BF16, plain `x` only), one more program also
-    returns `x @ extra_weight.T` ([M, R]).
+    over groups of `norm_weight.numel()` columns, gated by `gate`(z), is
+    applied first.
+    With `extra_weight` ([R, K] BF16, or E4M3 with `extra_scale` [R, K // 32]
+    E8M0; plain `x` only), extra programs also return `x @ extra_weight.T`
+    ([M, R]) in BF16 x BF16 -> fp32 precision (W8A16 for E4M3).
     """
     _, k = weight.shape
     m = x.shape[0]
@@ -348,7 +400,8 @@ def mxfp8_gemv(
     prologue, group = 0, 32
     if norm_weight is not None:
         assert z is not None and z.stride(-1) == 1 and x.shape[1] == k
-        prologue, group = 1, norm_weight.numel()
+        assert gate in ("silu", "sigmoid")
+        prologue, group = (1 if gate == "silu" else 3), norm_weight.numel()
     elif silu_mul:
         assert x.shape[1] == 2 * k
         prologue = 2
@@ -358,7 +411,8 @@ def mxfp8_gemv(
     extra_out = None
     if extra_weight is not None:
         assert prologue == 0 and extra_weight.shape[1] == k
-        assert extra_weight.is_contiguous() and extra_weight.shape[0] <= 16
+        assert extra_weight.is_contiguous()
+        assert (extra_scale is not None) == (extra_weight.dtype != x.dtype)
         extra_out = x.new_empty((m, extra_weight.shape[0]))
     key = (n_out, k, prologue, x.device.index or 0)
     global _TUNED
@@ -384,6 +438,7 @@ def mxfp8_gemv(
                 group,
                 cfg,
                 extra_weight,
+                extra_scale,
                 extra_out,
             )
             break
@@ -407,6 +462,7 @@ def _launch(
     group,
     cfg,
     extra_weight,
+    extra_scale,
     extra_out,
 ):
     m, n_out = out.shape
@@ -414,7 +470,7 @@ def _launch(
     block_n, block_k, num_warps, num_stages = cfg
     block_k = max(block_k, group)
     r = 0 if extra_weight is None else extra_weight.shape[0]
-    _mxfp8_gemv_kernel[(triton.cdiv(n_out, block_n) + (r > 0),)](
+    _mxfp8_gemv_kernel[(triton.cdiv(n_out, block_n) + triton.cdiv(r, 16),)](
         x,
         z if z is not None else x,
         norm_weight if norm_weight is not None else x,
@@ -422,6 +478,7 @@ def _launch(
         weight_scale_swizzled,
         out,
         extra_weight if extra_weight is not None else x,
+        extra_scale if extra_scale is not None else x,
         extra_out if extra_out is not None else out,
         m,
         n_out,
@@ -434,7 +491,7 @@ def _launch(
         KT=triton.cdiv(k // 32, 4),
         PROLOGUE=prologue,
         GROUP=group,
-        R_PAD=max(triton.next_power_of_2(r), 2),
+        EXTRA_SCALED=extra_scale is not None,
         BLOCK_M=16,
         BLOCK_N=block_n,
         BLOCK_K=block_k,
