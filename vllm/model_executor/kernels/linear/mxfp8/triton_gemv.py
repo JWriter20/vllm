@@ -203,10 +203,11 @@ def _mxfp8_gemv_kernel(
     BLOCK_K: tl.constexpr,
 ):
     NB: tl.constexpr = BLOCK_K // 32
-    pid_n = tl.program_id(0)
+    # With extra rows, program 0 computes them so they never trail a wave.
+    pid_n = tl.program_id(0) - tl.minimum(R, 1)
     offs_m = tl.arange(0, BLOCK_M)
     mask_m = offs_m < M
-    if pid_n >= tl.cdiv(N, BLOCK_N):
+    if pid_n < 0:
         _bf16_rows(
             x_ptr,
             extra_w_ptr,

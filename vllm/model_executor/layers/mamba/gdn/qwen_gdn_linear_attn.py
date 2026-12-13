@@ -29,13 +29,11 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
-from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
 from vllm.model_executor.kernels.linear.mxfp8.triton_gemv import fused_mxfp8_linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
-    LinearBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
@@ -960,23 +958,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # FlashInfer GEMMs share a process-wide workspace. Off with ubatching and LoRA.
         self._ba_stream = None
         ba_method = getattr(self.in_proj_ba, "quant_method", None)
-        # A Marlin ba GEMM has its own workspace, so it may overlap too; LoRA
-        # wrappers added later turn the overlap off per layer at runtime.
-        ba_marlin = envs.VLLM_GDN_BA_OVERLAP_MARLIN and isinstance(
-            getattr(ba_method, "kernel", None), MarlinMxfp8LinearKernel
-        )
         if (
             overlap_ba_proj
             and current_platform.is_cuda()
-            and (
-                (
-                    isinstance(ba_method, UnquantizedLinearMethod)
-                    and ba_method._gemm_impl is cuda_unquantized_gemm
-                    and vllm_config.lora_config is None
-                )
-                or ba_marlin
-            )
+            and isinstance(ba_method, UnquantizedLinearMethod)
+            and ba_method._gemm_impl is cuda_unquantized_gemm
             and not vllm_config.parallel_config.use_ubatching
+            and vllm_config.lora_config is None
         ):
             self._ba_stream = aux_stream()
             self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
@@ -1657,7 +1645,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Part 1: Input Projection
         # ============================================================
         qkvz_in = hidden_states if qkvz_input is None else qkvz_input
-        if self._ba_stream is None or not isinstance(self.in_proj_ba, LinearBase):
+        if self._ba_stream is None:
             mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
             ba, _ = self.in_proj_ba(hidden_states)
         else:
