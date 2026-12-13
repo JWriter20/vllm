@@ -4,6 +4,7 @@ import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from vllm import envs
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
     AllBlocksCleared,
@@ -175,6 +176,12 @@ class BlockPool:
         # Callbacks for blocks released with ``unpin_blocks`` whose contents
         # are still being read until the pool reuses them.
         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
+        # Block id -> times eviction will still pass over the block. A prefix
+        # hit earns one, up to the maximum; being passed over spends one.
+        self._max_reuse_credits = (
+            envs.VLLM_PREFIX_CACHE_REUSE_CREDITS if enable_caching else 0
+        )
+        self._reuse_credits: dict[int, int] = {}
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -743,6 +750,8 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
+        if self._reuse_credits:
+            self._pass_over_reused_blocks(num_blocks)
         ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
 
         if self._reuse_watchers:
@@ -770,6 +779,33 @@ class BlockPool:
                 if self.metrics_collector:
                     self.metrics_collector.on_block_allocated(block)
         return ret
+
+    def _pass_over_reused_blocks(self, num_blocks: int) -> None:
+        """Move blocks that earned reuse credits from the next `num_blocks`
+        eviction candidates to the tail of the free queue, one credit each.
+
+        Credits only shrink here, so this ends with `num_blocks` candidates
+        without credits at the head: nothing is pinned and no allocation fails.
+        """
+        queue = self.free_block_queue
+        credits = self._reuse_credits
+        block = queue.fake_free_list_head.next_free_block
+        num_candidates = 0
+        while num_candidates < num_blocks and credits:
+            assert block is not None and block is not queue.fake_free_list_tail
+            next_block = block.next_free_block
+            num_credits = credits.pop(block.block_id, 0)
+            if num_credits and block.block_hash is not None:
+                if num_credits > 1:
+                    credits[block.block_id] = num_credits - 1
+                if next_block is queue.fake_free_list_tail:
+                    # Already the last block; examine it again.
+                    continue
+                queue.remove(block)
+                queue.append(block)
+            else:
+                num_candidates += 1
+            block = next_block
 
     def _notify_reuse(self, blocks: Iterable[KVCacheBlock]) -> None:
         for block in blocks:
@@ -808,6 +844,7 @@ class BlockPool:
         moved: list[KVCacheBlock] = []
         for block in blocks:
             if block.ref_cnt == 0 and block.prev_free_block is not None:
+                self._reuse_credits.pop(block.block_id, None)
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
@@ -844,9 +881,13 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        max_credits = self._max_reuse_credits
         for block in blocks:
             if block.is_null:
                 continue
+            if max_credits:
+                num_credits = self._reuse_credits.get(block.block_id, 0)
+                self._reuse_credits[block.block_id] = min(num_credits + 1, max_credits)
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
             if block.ref_cnt == 0:
@@ -946,6 +987,7 @@ class BlockPool:
         self.cached_block_hash_to_block.clear()
         self.cached_block_hashes_by_block.clear()
         self._unmaterialized_block_ids.clear()
+        self._reuse_credits.clear()
         if self._reuse_watchers:
             self._notify_reuse(
                 [self.blocks[block_id] for block_id in list(self._reuse_watchers)]
