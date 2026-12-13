@@ -12,6 +12,7 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHash,
+    BlockHashListWithBlockSize,
     KVCacheBlock,
     get_request_block_hasher,
     init_none_hash,
@@ -518,6 +519,47 @@ def test_dflash_window_hit_needs_only_the_window_before_request_end(
     assert [b.block_id for b in blocks] == [
         i + 10 if i >= 8 else 0 for i in range(num_hit_blocks)
     ]
+
+
+@pytest.mark.parametrize("cached", [[], [3]])
+def test_dflash_window_fine_grained_hit_starts_cold(cached):
+    """With sub-block hits the drafter never shortens the hit: blocks missing
+    from its read range stay null, and the block holding the hit boundary is
+    left out (allocated fresh, never published as cached)."""
+    block_pool = BlockPool(num_gpu_blocks=32, enable_caching=True, hash_block_size=4)
+    hashes = [BlockHash(str(i).encode()) for i in range(10)]
+    for i in cached:
+        block_pool.cached_block_hash_to_block.insert(
+            make_block_hash_with_group_id(
+                BlockHashListWithBlockSize(hashes, 4, 8)[i], 0
+            ),
+            block_pool.blocks[i + 10],
+        )
+    layer = DFlashSlidingWindowManager.layer_config(
+        AttentionSpec(block_size=8, num_kv_heads=1, head_size=1, dtype=torch.float32),
+        sliding_window=8,
+        num_speculative_tokens=2,
+    )
+
+    # A 38-token request reads drafter KV from token 31 (block 3) on.
+    (blocks,), hit_length = DFlashSlidingWindowManager.find_longest_cache_hit(
+        block_hashes=hashes,
+        max_length=37,
+        kv_cache_group_ids=[0],
+        block_pool=block_pool,
+        block_size=8,
+        manager_config=layer.manager_config,
+        alignment_tokens=4,
+        num_request_tokens=38,
+    )
+
+    assert hit_length == 36
+    assert [b.block_id for b in blocks] == [0, 0, 0, 13 if cached else 0]
+
+    manager = get_sliding_window_manager(layer, block_pool)
+    manager.add_local_computed_blocks("r", blocks, hit_length, 0)
+    assert not manager._partial_hit_reqs
+    assert manager.num_cached_block["r"] == 5
 
 
 @pytest.mark.parametrize(

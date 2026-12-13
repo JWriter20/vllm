@@ -1453,7 +1453,14 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
     only past the last target token, and everything from `h` on is
     recomputed.
+
+    With fine-grained (sub-block) hits, the drafter never limits the hit: a
+    block missing from that range is left null and the drafter starts cold
+    there (its writes to null blocks are dropped and verification keeps the
+    output exact), and the block holding a sub-block hit is allocated fresh.
     """
+
+    supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @dataclass(frozen=True, slots=True)
     class Params(SlidingWindowManager.Params):
@@ -1538,6 +1545,32 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         self._num_null_prefix_blocks.pop(request_id, None)
         return super().pop_blocks_for_free(request_id)
 
+    def _has_partial_local_hit(
+        self,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+    ) -> bool:
+        # Hits never include the block holding a sub-block boundary: no CoW.
+        return False
+
+    def add_local_computed_blocks(
+        self,
+        request_id: str,
+        new_computed_blocks: Sequence[KVCacheBlock],
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+    ) -> None:
+        super().add_local_computed_blocks(
+            request_id,
+            new_computed_blocks,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+        )
+        if num_local_computed_tokens % self.block_size:
+            # The fresh block holding a sub-block hit lacks the KV below the
+            # hit, so it must never be published as a cached block.
+            self.num_cached_block[request_id] += 1
+
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
@@ -1574,13 +1607,8 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         """
         assert isinstance(manager_config.params, DFlashSlidingWindowManager.Params)
         assert dcp_world_size == 1
-        assert alignment_tokens % block_size == 0
         block_hashes = resolve_block_hashes(
-            block_hashes,
-            block_pool.hash_block_size,
-            block_size,
-            supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
-            alignment_tokens=alignment_tokens,
+            block_hashes, block_pool.hash_block_size, block_size
         )
         if num_request_tokens is None:
             num_request_tokens = max_length
@@ -1590,6 +1618,16 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
         computed_blocks: tuple[list[KVCacheBlock], ...] = tuple(
             [block_pool.null_block] * max_num_blocks for _ in kv_cache_group_ids
         )
+        if alignment_tokens < block_size:
+            # Fine-grained: reuse what is cached, leave the rest cold.
+            for i in range(min(first_block, max_num_blocks), max_num_blocks):
+                cached = block_pool.get_cached_block(
+                    block_hashes[i], kv_cache_group_ids
+                )
+                for computed, cached_block in zip(computed_blocks, cached or ()):
+                    computed[i] = cached_block
+            return computed_blocks, max_length // alignment_tokens * alignment_tokens
+        assert alignment_tokens % block_size == 0
         num_blocks = min(first_block, max_num_blocks)
         while num_blocks < max_num_blocks and (
             cached_block := block_pool.get_cached_block(
