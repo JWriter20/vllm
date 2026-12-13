@@ -249,6 +249,9 @@ class SingleTypeKVCacheManager(ABC):
         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
         # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
         self.shared_prefix_checkpoint = False
+        # Set with it on full-attention groups: key their blocks at every hash
+        # boundary, so a shared prefix ending inside a block is seen as one.
+        self.caches_interior_boundaries = False
         # Partial-hit copy-on-write bookkeeping. Populated only by fine-grained
         # managers (full attention, mamba); harmlessly empty elsewhere.
         self._partial_hit_reqs: dict[str, tuple[int, KVCacheBlock]] = {}
@@ -985,6 +988,7 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
+        num_cached_before = self.num_cached_block.get(request.request_id, 0)
         super().cache_blocks(
             request,
             num_tokens,
@@ -994,6 +998,16 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         hash_block_size = self.block_pool.hash_block_size
         if self.block_size == hash_block_size:
             return
+        if self.caches_interior_boundaries:
+            blocks = self.req_to_blocks[request.request_id]
+            num_cached_after = self.num_cached_block.get(request.request_id, 0)
+            for block_idx in range(num_cached_before, num_cached_after):
+                self.block_pool.cache_interior_boundaries(
+                    request,
+                    blocks[block_idx],
+                    block_start=block_idx * self.block_size,
+                    kv_cache_group_id=self.kv_cache_group_id,
+                )
         self._cache_partial_tail_block(request, num_tokens)
 
     def _cache_partial_tail_block(
@@ -1004,8 +1018,8 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         """Cache the prompt tail when it ends inside a cache block.
 
         Only the final prompt hash boundary is registered as a partial
-        prefix-cache entry; intermediate hash boundaries inside the same cache
-        block are intentionally skipped.
+        prefix-cache entry, unless `caches_interior_boundaries` also asks for
+        the hash boundaries below it.
         """
         hash_block_size = self.block_pool.hash_block_size
         boundary_tokens = min(
@@ -1025,13 +1039,22 @@ class FullAttentionManager(SingleTypeKVCacheManager):
         block_idx = boundary_tokens // self.block_size
         if block_idx >= len(blocks):
             return
+        block = blocks[block_idx]
+        newly_cached = block.block_hash is None
         self.block_pool.cache_partial_block(
             request=request,
-            block=blocks[block_idx],
+            block=block,
             num_tokens=boundary_tokens,
             kv_cache_group_id=self.kv_cache_group_id,
             block_size=self.block_size,
         )
+        if self.caches_interior_boundaries and newly_cached:
+            self.block_pool.cache_interior_boundaries(
+                request,
+                block,
+                block_start=block_idx * self.block_size,
+                kv_cache_group_id=self.kv_cache_group_id,
+            )
 
 
 class RSWAManager(FullAttentionManager):

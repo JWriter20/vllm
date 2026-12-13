@@ -169,16 +169,19 @@ def test_sibling_resumes_from_the_observed_junction():
     )
 
 
-def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
-    """An early prefix end reuses the latest materialized shared block."""
-    block_size, hash_block_size = 16, 4
+@pytest.mark.parametrize(
+    "block_size,hash_block_size,shared",
+    [(16, 4, 24), (1088, 64, 1462), (1088, 64, 2150), (1408, 64, 2150)],
+)
+def test_siblings_resume_inside_a_block(block_size, hash_block_size, shared):
+    """Two prompts that share an opening ending inside a block let the third
+    resume at the last hash boundary of the opening, not at the block before."""
     manager = _manager(block_size, hash_block_size)
     stub = _stub(manager, block_size, hash_block_size)
 
-    shared = 24
     owner = make_request(
         "owner",
-        PREFIX[:shared] + [-1] * 16,
+        PREFIX[:shared] + [-1] * block_size,
         hash_block_size,
         sha256,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
@@ -187,16 +190,37 @@ def test_sibling_resumes_below_the_block_grid_when_the_prefix_ends_early():
 
     follower = make_request(
         "follower",
-        PREFIX[:shared] + [-2] * 16,
+        PREFIX[:shared] + [-2] * block_size,
         hash_block_size,
         sha256,
         num_hash_lookahead_tokens=manager.block_pool.num_hash_lookahead_tokens,
     )
     _prefill(manager, stub, follower)
 
-    resume = shared // block_size * block_size
-    hit = _sibling_hit(manager, shared, [-3] * 16, hash_block_size)
+    # The hash of a block covers the token after it.
+    resume = (shared - 1) // hash_block_size * hash_block_size
+    assert resume % block_size
+    hit = _sibling_hit(manager, shared, [-3] * block_size, hash_block_size)
     assert hit == resume, f"expected the resume point at {resume}, got {hit}"
+
+
+def test_interior_boundaries_leave_with_their_block():
+    """Evicting a full-attention block drops every key that points to it."""
+    manager = _manager(1088, 64)
+    owner = make_request(
+        "owner", PREFIX[:2400], 64, sha256, num_hash_lookahead_tokens=1
+    )
+    _prefill(manager, _stub(manager, 1088, 64), owner)
+    pool = manager.block_pool
+    blocks = list(manager.coordinator.single_type_managers[0].req_to_blocks["owner"])
+    assert len(blocks) == 3
+    for num_tokens in range(64, 2400, 64):
+        key = owner.block_hashes[num_tokens // 64 - 1]
+        assert pool.get_cached_block(key, [0]) == [blocks[(num_tokens - 1) // 1088]]
+    manager.free(owner)
+    pool.evict_blocks({block.block_id for block in blocks})
+    assert not any(pool.get_cached_block(key, [0]) for key in owner.block_hashes)
+    assert not pool.cached_block_hashes_by_block
 
 
 def test_mamba_prefix_cache_respects_lookahead():
