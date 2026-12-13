@@ -26,10 +26,16 @@ MAX_M = 32
 MAX_EXTRA_ROWS = 256
 
 
-def use_small_m_gemv(x: torch.Tensor, k: int) -> bool:
-    """Whether `x` (an unquantized [..., k] activation) takes the GEMV."""
+def use_small_m_gemv(layer: torch.nn.Module, x: torch.Tensor, k: int) -> bool:
+    """Whether `layer` runs `x` (an unquantized [..., k] activation) as a GEMV.
+
+    Only the lm_head by default: the GEMM reads its weights at well below the
+    memory bandwidth, while smaller layers only break even."""
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
     return (
         envs.VLLM_MXFP8_SMALL_M_GEMV
+        and (envs.VLLM_MXFP8_GEMV_LAYERS or isinstance(layer, ParallelLMHead))
         and x.numel() <= MAX_M * x.shape[-1]
         and k % 128 == 0
         and x.stride(-1) == 1
@@ -55,7 +61,7 @@ def fused_mxfp8_linear(
         _is_plain(linear)
         and isinstance(kernel, FlashInferCutlassMxfp8LinearKernel)
         and x.dim() == 2
-        and use_small_m_gemv(x, linear.weight.shape[1])
+        and use_small_m_gemv(linear, x, linear.weight.shape[1])
     ):
         return None
     extra = {}

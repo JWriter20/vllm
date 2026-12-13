@@ -128,7 +128,7 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         N = layer.output_size_per_partition
 
         qa = as_quantized_activation(x, self.input_quant_key())
-        if qa is None and use_small_m_gemv(x, K):
+        if qa is None and use_small_m_gemv(layer, x, K):
             output = mxfp8_gemv(
                 x.view(-1, K), weight, weight_scale, N, layer.params_dtype
             )

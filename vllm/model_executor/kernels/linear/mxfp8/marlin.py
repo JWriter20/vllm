@@ -67,7 +67,7 @@ class MarlinMxfp8LinearKernel(Mxfp8LinearKernel):
         )
 
         n, k = layer.output_size_per_partition, layer.input_size_per_partition
-        if envs.VLLM_MXFP8_SMALL_M_GEMV and n <= MAX_EXTRA_ROWS:
+        if envs.VLLM_GDN_FUSED_BA_PROJ and n <= MAX_EXTRA_ROWS:
             # Kept for the small-M GEMV, which computes small layers as extra
             # W8A16 rows next to a neighbouring MXFP8 GEMM.
             layer.mxfp8_w8a16 = (

@@ -11,11 +11,16 @@ from vllm.platforms import current_platform
 if not (current_platform.is_cuda() and current_platform.has_device_capability(120)):
     pytest.skip("requires SM120+ with FlashInfer MXFP8", allow_module_level=True)
 
-from vllm.model_executor.kernels.linear.mxfp8.triton_gemv import mxfp8_gemv
+from vllm.model_executor.kernels.linear.mxfp8.triton_gemv import (
+    MAX_M,
+    mxfp8_gemv,
+    use_small_m_gemv,
+)
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
     mxfp8_e4m3_quantize,
     swizzle_mxfp8_scale,
 )
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 from vllm.utils import flashinfer as vllm_flashinfer
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -115,3 +120,16 @@ def test_small_m_gemv_extra_rows(m: int, rows: int, scaled: bool):
         torch.testing.assert_close(
             extra_out, _marlin(x, extra, extra_scale), atol=tol, rtol=2**-7
         )
+
+
+def test_only_lm_head_by_default(monkeypatch: pytest.MonkeyPatch):
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    other = torch.nn.Module()
+    x, large = torch.empty(MAX_M, 2048), torch.empty(MAX_M + 1, 2048)
+    assert not use_small_m_gemv(head, x, 2048)
+    monkeypatch.setenv("VLLM_MXFP8_SMALL_M_GEMV", "1")
+    assert use_small_m_gemv(head, x, 2048)
+    assert not use_small_m_gemv(head, large, 2048)
+    assert not use_small_m_gemv(other, x, 2048)
+    monkeypatch.setenv("VLLM_MXFP8_GEMV_LAYERS", "1")
+    assert use_small_m_gemv(other, x, 2048)
