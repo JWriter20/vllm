@@ -24,6 +24,7 @@ from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_cutedsl
 from vllm.utils.math_utils import round_up
 
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
+from .triton_gemv import mxfp8_gemv, use_small_m_gemv
 
 logger = init_logger(__name__)
 
@@ -127,6 +128,13 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         N = layer.output_size_per_partition
 
         qa = as_quantized_activation(x, self.input_quant_key())
+        if qa is None and use_small_m_gemv(layer, x, K):
+            output = mxfp8_gemv(
+                x.view(-1, K), weight, weight_scale, N, layer.params_dtype
+            )
+            if bias is not None:
+                output = output + bias
+            return output.view(*x.shape[:-1], N)
         if qa is not None:
             input_mxfp8, input_scale = qa.data, qa.scale
             out_dtype, input_shape = qa.orig_dtype, qa.orig_shape

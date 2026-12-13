@@ -205,6 +205,11 @@ if TYPE_CHECKING:
     VLLM_LORA_CPU_METADATA: bool = False
     VLLM_LORA_FUSED_SMALL: bool = False
     VLLM_LORA_NARROW_MODULES: str = ""
+    VLLM_MXFP8_SMALL_M_GEMV: bool = False
+    VLLM_MXFP8_GEMV_LAYERS: bool = False
+    VLLM_MXFP8_GEMV_CONFIGS: str | None = None
+    VLLM_QWEN4_FUSED_SHARED_GATE: bool = False
+    VLLM_GDN_FUSED_BA_PROJ: bool = False
     VLLM_SCHED_HOL_SKIP_MAX_AGE_S: float = 5.0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
@@ -831,6 +836,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # have weights on matching LoRA linears skips LoRA on all others, in its own
     # set of CUDA graphs. Empty: every LoRA linear runs whenever one is active.
     "VLLM_LORA_NARROW_MODULES": lambda: os.environ.get("VLLM_LORA_NARROW_MODULES", ""),
+    # A FlashInfer CUTLASS MXFP8 lm_head runs batches of up to 32 rows as one
+    # Triton kernel with the activation quantization fused in (same results).
+    "VLLM_MXFP8_SMALL_M_GEMV": lambda: (
+        os.environ.get("VLLM_MXFP8_SMALL_M_GEMV", "0") == "1"
+    ),
+    # With VLLM_MXFP8_SMALL_M_GEMV: use that kernel for the other MXFP8 linears
+    # too, and fuse the Qwen4 shared expert's SwiGLU into it (same results).
+    "VLLM_MXFP8_GEMV_LAYERS": lambda: (
+        os.environ.get("VLLM_MXFP8_GEMV_LAYERS", "0") == "1"
+    ),
+    # JSON of tuned {"N,K": [BLOCK_N, BLOCK_K, num_warps, num_stages]} for it.
+    "VLLM_MXFP8_GEMV_CONFIGS": lambda: os.environ.get("VLLM_MXFP8_GEMV_CONFIGS"),
+    # Qwen4: compute the shared expert's gate logit inside the shared gate_up
+    # MXFP8 GEMV (needs VLLM_MXFP8_GEMV_LAYERS). Changes the gate's fp32
+    # summation order versus the cuBLAS GEMV.
+    "VLLM_QWEN4_FUSED_SHARED_GATE": lambda: (
+        os.environ.get("VLLM_QWEN4_FUSED_SHARED_GATE", "0") == "1"
+    ),
+    # GDN: compute a small (Marlin MXFP8) in_proj_ba inside the in_proj_qkvz
+    # MXFP8 GEMV (needs VLLM_MXFP8_GEMV_LAYERS). Same W8A16 precision as
+    # Marlin; the fp32 summation order differs.
+    "VLLM_GDN_FUSED_BA_PROJ": lambda: (
+        os.environ.get("VLLM_GDN_FUSED_BA_PROJ", "0") == "1"
+    ),
     # Waiting requests per step that may pass a head-of-queue request that
     # does not fit in the free KV blocks. 0 keeps strict queue order.
     "VLLM_SCHED_HOL_SKIP": lambda: int(os.environ.get("VLLM_SCHED_HOL_SKIP", "0")),

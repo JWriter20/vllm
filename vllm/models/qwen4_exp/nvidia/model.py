@@ -14,6 +14,8 @@ from vllm.config import VllmConfig
 from vllm.config.kernel import NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import get_pp_group
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.model_executor.kernels.linear.mxfp8.triton_gemv import fused_mxfp8_linear
+from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
 from vllm.model_executor.layers.fusion.mm_input_norm import build_mm_input_norm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -225,10 +227,26 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         mlp = self.shared_expert
         assert mlp is not None and mlp.expert_gate is not None
-        gate_up, _ = mlp.gate_up_proj(x)
-        out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
-        out, _ = mlp.down_proj(out)
-        gate, _ = mlp.expert_gate(x)
+        fused = None
+        if envs.VLLM_QWEN4_FUSED_SHARED_GATE:
+            # The gate logit rides along in gate_up's GEMV; only its fp32
+            # summation order differs from the cuBLAS GEMV.
+            fused = fused_mxfp8_linear(
+                mlp.gate_up_proj, x, extra_linear=mlp.expert_gate
+            )
+        if fused is not None:
+            gate_up, gate = fused
+        else:
+            gate_up, _ = mlp.gate_up_proj(x)
+            gate = None
+        out = None
+        if isinstance(mlp.act_fn, SiluAndMul):
+            out = fused_mxfp8_linear(mlp.down_proj, gate_up, silu_mul=True)
+        if out is None:
+            out = maybe_fused_act_quant(mlp.act_fn, gate_up, mlp.down_proj)
+            out, _ = mlp.down_proj(out)
+        if gate is None:
+            gate, _ = mlp.expert_gate(x)
         return out, gate
 
     def forward(

@@ -29,6 +29,7 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
+from vllm.model_executor.kernels.linear.mxfp8.triton_gemv import fused_mxfp8_linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
@@ -1627,7 +1628,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Part 1: Input Projection
         # ============================================================
         qkvz_in = hidden_states if qkvz_input is None else qkvz_input
-        if self._ba_stream is None:
+        fused = None
+        if envs.VLLM_GDN_FUSED_BA_PROJ and qkvz_input is None:
+            fused = fused_mxfp8_linear(
+                self.in_proj_qkvz, hidden_states, extra_linear=self.in_proj_ba
+            )
+        if fused is not None:
+            mixed_qkvz, ba = fused
+        elif self._ba_stream is None:
             mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
             ba, _ = self.in_proj_ba(hidden_states)
         else:
