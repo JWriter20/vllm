@@ -87,6 +87,8 @@ class BatchExecutionDescriptor:
     # not decode-graph eligible, even if their queries fit within the bound.
     max_query_len: int | None = None
     num_active_loras: int = 0
+    # LoRA runs on the VLLM_LORA_NARROW_MODULES layers only.
+    lora_narrow: bool = False
     # Number of microbatches the batch is split into (DBO). 1 means no splitting.
     num_ubatches: int = 1
 
@@ -169,8 +171,14 @@ class CudaGraphManager:
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
         decode_request_sizes: Sequence[int] | None = None,
+        capture_narrow_lora: bool = False,
     ):
         self.vllm_config = vllm_config
+        self.capture_narrow_lora = capture_narrow_lora
+        # All-layers LoRA descriptor -> its narrow twin.
+        self._narrow_twins: dict[
+            BatchExecutionDescriptor, BatchExecutionDescriptor
+        ] = {}
         self.decode_request_sizes = decode_request_sizes
         self.device = device
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
@@ -386,6 +394,14 @@ class CudaGraphManager:
         )
         for desc in decode_descs + token_keyed_descs:
             descs_by_mode[desc.cg_mode].append(desc)
+            if (
+                self.capture_narrow_lora
+                and desc.num_active_loras > 0
+                and desc.num_ubatches == 1
+            ):
+                twin = replace(desc, lora_narrow=True)
+                self._narrow_twins[desc] = twin
+                descs_by_mode[desc.cg_mode].append(twin)
         for mode, descs in descs_by_mode.items():
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
@@ -562,6 +578,7 @@ class CudaGraphManager:
         num_active_loras: int,
         max_query_len: int | None = None,
         num_ubatches: int = 1,
+        lora_narrow: bool = False,
     ) -> BatchExecutionDescriptor:
         """Find the graph to run a batch with, else an eager descriptor.
 
@@ -569,7 +586,8 @@ class CudaGraphManager:
         length that covers `num_tokens`, which may be padded (e.g. to the DP
         maximum), if that graph holds its requests. Other batches, and decode
         batches no decode graph takes, take the smallest compatible token-keyed
-        graph.
+        graph. A narrow LoRA batch takes that graph's narrow twin; without one it
+        runs the all-layers graph, which computes the same result.
         """
         effective_loras = self._resolve_effective_loras(num_active_loras)
         if self._graphs_captured and num_tokens > 0:
@@ -591,12 +609,13 @@ class CudaGraphManager:
                     max_query_len,
                     num_ubatches,
                 ):
-                    return desc
+                    return self._narrow_twins.get(desc, desc) if lora_narrow else desc
         return BatchExecutionDescriptor(
             cg_mode=CUDAGraphMode.NONE,
             num_tokens=num_tokens,
             num_reqs=num_reqs,
             num_active_loras=effective_loras,
+            lora_narrow=lora_narrow,
             num_ubatches=num_ubatches,
         )
 
@@ -646,6 +665,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         lora_capture_cases: list[int] | None = None,
         varlen_decode: bool = False,
         ubatch_runner: "UBatchRunner | None" = None,
+        capture_narrow_lora: bool = False,
     ):
         super().__init__(
             vllm_config,
@@ -655,6 +675,7 @@ class ModelCudaGraphManager(CudaGraphManager):
             lora_capture_cases=lora_capture_cases,
             varlen_decode=varlen_decode,
             ubatch_runner=ubatch_runner,
+            capture_narrow_lora=capture_narrow_lora,
         )
         self.hidden_states: torch.Tensor | None = None
         self.aux_hidden_states: list[torch.Tensor] = []
@@ -677,7 +698,7 @@ class ModelCudaGraphManager(CudaGraphManager):
         kv_cache_config: KVCacheConfig,
         pcp_manager: "PCPManager | None" = None,
         use_aux_hidden_state_outputs: bool = False,
-        lora_capture_hook: Callable[[int, int, int], None] | None = None,
+        lora_capture_hook: Callable[[int, int, int, bool], None] | None = None,
         progress_bar_desc: str = "Capturing CUDA graphs",
         pp_handler: "PPHandler | None" = None,
     ) -> None:
@@ -759,7 +780,9 @@ class ModelCudaGraphManager(CudaGraphManager):
 
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:
-                lora_capture_hook(desc.num_active_loras, num_reqs, num_tokens)
+                lora_capture_hook(
+                    desc.num_active_loras, num_reqs, num_tokens, desc.lora_narrow
+                )
 
             num_tokens_across_dp = (
                 torch.full((self.dp_size,), num_tokens, dtype=torch.int32, device="cpu")
@@ -852,6 +875,7 @@ class ModelCudaGraphManager(CudaGraphManager):
                     batch_descriptor = BatchDescriptor(
                         num_tokens=num_tokens,
                         num_active_loras=desc.num_active_loras,
+                        lora_narrow=desc.lora_narrow,
                     )
                 with set_forward_context(
                     attn_metadata,

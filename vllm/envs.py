@@ -204,6 +204,7 @@ if TYPE_CHECKING:
     VLLM_PREFIX_CACHE_REUSE_CREDITS: int = 0
     VLLM_LORA_CPU_METADATA: bool = False
     VLLM_LORA_FUSED_SMALL: bool = False
+    VLLM_LORA_NARROW_MODULES: str = ""
     VLLM_SCHED_HOL_SKIP_MAX_AGE_S: float = 5.0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
@@ -826,6 +827,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_LORA_FUSED_SMALL": lambda: (
         os.environ.get("VLLM_LORA_FUSED_SMALL", "0") == "1"
     ),
+    # Regex (re.fullmatch on runtime module names). A batch whose adapters only
+    # have weights on matching LoRA linears skips LoRA on all others, in its own
+    # set of CUDA graphs. Empty: every LoRA linear runs whenever one is active.
+    "VLLM_LORA_NARROW_MODULES": lambda: os.environ.get("VLLM_LORA_NARROW_MODULES", ""),
     # Waiting requests per step that may pass a head-of-queue request that
     # does not fit in the free KV blocks. 0 keeps strict queue order.
     "VLLM_SCHED_HOL_SKIP": lambda: int(os.environ.get("VLLM_SCHED_HOL_SKIP", "0")),

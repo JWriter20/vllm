@@ -74,6 +74,8 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
     # The adapter branch consumes the original activation, independently of
     # whether the wrapped base layer can consume a pre-quantized activation.
     requires_unquantized_input = True
+    # Set by the LoRA manager on layers outside VLLM_LORA_NARROW_MODULES.
+    outside_narrow_modules = False
 
     def __init__(self, base_layer: LinearBase):
         super().__init__()
@@ -190,6 +192,18 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             lora_b, non_blocking=True
         )
 
+    def lora_inactive_for_batch(self) -> bool:
+        """Whether `base_layer` alone computes this batch: no request uses an
+        adapter, or the batch is narrow and this layer is outside the narrow
+        modules. Constant for a CUDA graph key, so it may be branched on during
+        capture. False whenever that is not known."""
+        meta = getattr(self.punica_wrapper, "token_mapping_meta", None)
+        if meta is None or torch.compiler.is_compiling():
+            return False
+        return bool(meta.no_lora_flag_cpu.item()) or (
+            self.outside_narrow_modules and self.punica_wrapper.lora_narrow
+        )
+
     def _get_quant_method(self) -> QuantizeMethodBase:
         quant_method = self.base_layer.quant_method
         if quant_method is None:
@@ -223,6 +237,9 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
     def _apply_lora_to_output(
         self, x: torch.Tensor, output: torch.Tensor
     ) -> torch.Tensor:
+        if self.lora_inactive_for_batch():
+            return output
+
         original_shape = output.shape if output.ndim == 3 else None
 
         # In transformers backend, x and output have extra batch dimension like
@@ -262,11 +279,10 @@ class BaseLinearLayerWithLoRA(BaseLayerWithLoRA):
             apply = partial(quant_method.apply, self.base_layer, bias=bias)
             return apply_flattened(apply, x)
 
-        meta = getattr(self.punica_wrapper, "token_mapping_meta", None)
-        if meta is not None and bool(meta.no_lora_flag_cpu.item()):
-            # No request in this batch uses an adapter: skip the zero buffer,
-            # the aux stream and the add (read eagerly, also at graph capture,
-            # like the no-LoRA check inside lora_shrink/lora_expand).
+        if self.lora_inactive_for_batch():
+            # Skip the zero buffer, the aux stream and the add (read eagerly,
+            # also at graph capture, like the no-LoRA check inside
+            # lora_shrink/lora_expand).
             return base_fn()
 
         def lora_fn() -> torch.Tensor:

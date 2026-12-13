@@ -2,12 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterable
 from typing import TypeVar
 
 import torch
 from torch import nn
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.logger import init_logger
@@ -21,6 +23,7 @@ from vllm.lora.layers import (
     LoRAMappingType,
     TokenClassificationHeadWithLoRA,
 )
+from vllm.lora.layers.base_linear import BaseLinearLayerWithLoRA
 from vllm.lora.lora_model import LoRAModel, MoEEPLoadSpec
 from vllm.lora.lora_weights import (
     LoRAFullModuleWeights,
@@ -165,6 +168,7 @@ class LoRAModelManager:
         )
         self._init_punica_wrapper(max_num_batched_tokens, vllm_config)
         self._create_lora_modules()
+        self._mark_narrow_modules()
 
         self._classification_head: tuple[str, BaseClassificationHeadWithLoRA] | None = (
             None
@@ -375,6 +379,7 @@ class LoRAModelManager:
             "Activating LoRA. int id: %d, slot index: %d", lora_model.id, index
         )
         num_lora_weights_applied = 0
+        narrow = True
         for module_name, module in self.modules.items():
             if isinstance(module, BaseClassificationHeadWithLoRA):
                 full_module = self._get_module_to_save_weights(lora_model, module_name)
@@ -399,6 +404,7 @@ class LoRAModelManager:
                 module_lora.lora_b,
             )
             num_lora_weights_applied += 1
+            narrow &= not getattr(module, "outside_narrow_modules", False)
             logger.debug("Successfully loaded LoRA weights for module %s.", module_name)
         if num_lora_weights_applied == 0:
             logger.debug_once(
@@ -409,9 +415,60 @@ class LoRAModelManager:
             )
         self._active_adapters[lora_id] = None
         self.lora_index_to_id[index] = lora_model.id
+        if narrow:
+            self._narrow_adapters.add(lora_id)
         return True
 
+    def _mark_narrow_modules(self) -> None:
+        """Flag the LoRA linears outside VLLM_LORA_NARROW_MODULES."""
+        # Active adapters with no weights on a flagged linear.
+        self._narrow_adapters: set[int] = set()
+        self.has_narrow_modules = False
+        if not envs.VLLM_LORA_NARROW_MODULES:
+            return
+        pattern = re.compile(envs.VLLM_LORA_NARROW_MODULES)
+        linears = {
+            name: module
+            for name, module in self.modules.items()
+            if isinstance(module, BaseLinearLayerWithLoRA)
+        }
+        # A module reachable under several names is narrow if any name matches.
+        narrow = {id(m) for name, m in linears.items() if pattern.fullmatch(name)}
+        for module in linears.values():
+            module.outside_narrow_modules = id(module) not in narrow
+        num_outside = sum(m.outside_narrow_modules for m in linears.values())
+        if not narrow:
+            raise ValueError(
+                "VLLM_LORA_NARROW_MODULES matches no LoRA linear layer: "
+                f"{envs.VLLM_LORA_NARROW_MODULES!r}"
+            )
+        self.has_narrow_modules = num_outside > 0
+        logger.info(
+            "LoRA narrow modules: %d of %d LoRA linears; a batch whose adapters "
+            "fit in them skips LoRA on the other %d.",
+            len(linears) - num_outside,
+            len(linears),
+            num_outside,
+        )
+
+    def is_narrow(self, lora_ids: Iterable[int]) -> bool:
+        """Whether every adapter is active with weights only on narrow modules.
+        False for an adapter not in a GPU slot: its weights are not known yet."""
+        return self.has_narrow_modules and self._narrow_adapters.issuperset(lora_ids)
+
+    def set_lora_narrow(self, narrow: bool) -> None:
+        """Select what `lora_inactive_for_batch` answers until the next call."""
+        # The language model's wrapper only: a narrow batch says nothing about
+        # the vision tower and connector passes, which have their own wrappers.
+        prefix = (
+            self.mm_mapping.language_model[0]
+            if self.supports_mm
+            else DEFAULT_LANGUAGE_WRAPPER_KEY
+        )
+        self.punica_wrapper_mapping[prefix].lora_narrow = narrow
+
     def _deactivate_adapter(self, lora_id: int):
+        self._narrow_adapters.discard(lora_id)
         try:
             index = self.lora_index_to_id.index(lora_id)
             self.lora_index_to_id[index] = None
@@ -470,6 +527,7 @@ class LoRAModelManager:
         self._registered_adapters.clear()
         self.lora_index_to_id = [None] * self.lora_slots
         self._active_adapters.clear()
+        self._narrow_adapters.clear()
         self._last_mapping = None
         self._last_slot_layout = None
 
