@@ -29,10 +29,13 @@ from vllm.distributed import (
 from vllm.forward_context import ForwardContext, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp, PluggableLayer
+from vllm.model_executor.kernels.linear.mxfp8.marlin import MarlinMxfp8LinearKernel
+from vllm.model_executor.kernels.linear.mxfp8.triton_gemv import fused_mxfp8_linear
 from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.layernorm import RMSNormGated
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    LinearBase,
     MergedColumnParallelLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
@@ -957,13 +960,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # FlashInfer GEMMs share a process-wide workspace. Off with ubatching and LoRA.
         self._ba_stream = None
         ba_method = getattr(self.in_proj_ba, "quant_method", None)
+        # A Marlin ba GEMM has its own workspace, so it may overlap too; LoRA
+        # wrappers added later turn the overlap off per layer at runtime.
+        ba_marlin = envs.VLLM_GDN_BA_OVERLAP_MARLIN and isinstance(
+            getattr(ba_method, "kernel", None), MarlinMxfp8LinearKernel
+        )
         if (
             overlap_ba_proj
             and current_platform.is_cuda()
-            and isinstance(ba_method, UnquantizedLinearMethod)
-            and ba_method._gemm_impl is cuda_unquantized_gemm
+            and (
+                (
+                    isinstance(ba_method, UnquantizedLinearMethod)
+                    and ba_method._gemm_impl is cuda_unquantized_gemm
+                    and vllm_config.lora_config is None
+                )
+                or ba_marlin
+            )
             and not vllm_config.parallel_config.use_ubatching
-            and vllm_config.lora_config is None
         ):
             self._ba_stream = aux_stream()
             self._ba_events = (torch.cuda.Event(), torch.cuda.Event())
@@ -1547,7 +1560,24 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         The RMSNormGated + quant sequence is eligible for fusion
         by the compilation pass when fuse_norm_quant is enabled.
         """
-        core_attn_out = self.norm(core_attn_out, z)
+        norm = self.norm
+        if (
+            norm.activation == "silu"
+            and norm.norm_before_gate
+            and norm.bias is None
+            and norm.weight.numel() == core_attn_out.shape[-1]
+            and core_attn_out.is_contiguous()
+        ):
+            output = fused_mxfp8_linear(
+                self.out_proj,
+                core_attn_out.flatten(-2),
+                z=z.flatten(-2),
+                norm_weight=norm.weight,
+                eps=norm.eps,
+            )
+            if output is not None:
+                return output
+        core_attn_out = norm(core_attn_out, z)
         output, _ = self.out_proj(core_attn_out.flatten(-2))
         return output
 
@@ -1627,7 +1657,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         # Part 1: Input Projection
         # ============================================================
         qkvz_in = hidden_states if qkvz_input is None else qkvz_input
-        if self._ba_stream is None:
+        if self._ba_stream is None or not isinstance(self.in_proj_ba, LinearBase):
             mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
             ba, _ = self.in_proj_ba(hidden_states)
         else:
