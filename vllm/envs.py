@@ -203,6 +203,10 @@ if TYPE_CHECKING:
     VLLM_SCHED_HOL_SKIP: int = 0
     VLLM_LORA_CPU_METADATA: bool = False
     VLLM_LORA_FUSED_SMALL: bool = False
+    VLLM_MXFP8_SMALL_M_GEMV: bool = False
+    VLLM_MXFP8_GEMV_CONFIGS: str | None = None
+    VLLM_GDN_BA_OVERLAP_MARLIN: bool = False
+    VLLM_QWEN4_FUSED_SHARED_GATE: bool = False
     VLLM_SCHED_HOL_SKIP_MAX_AGE_S: float = 5.0
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
@@ -824,6 +828,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (shrink + expand + add) instead of zero + shrink + expand.
     "VLLM_LORA_FUSED_SMALL": lambda: (
         os.environ.get("VLLM_LORA_FUSED_SMALL", "0") == "1"
+    ),
+    # FlashInfer CUTLASS MXFP8 linears run batches of up to 16 rows as one
+    # Triton kernel with the activation quantization fused in (same results).
+    "VLLM_MXFP8_SMALL_M_GEMV": lambda: (
+        os.environ.get("VLLM_MXFP8_SMALL_M_GEMV", "0") == "1"
+    ),
+    # JSON of tuned {"N,K": [BLOCK_N, BLOCK_K, num_warps, num_stages]} for it.
+    "VLLM_MXFP8_GEMV_CONFIGS": lambda: os.environ.get("VLLM_MXFP8_GEMV_CONFIGS"),
+    # Run a Marlin GDN in_proj_ba GEMM on the aux stream next to in_proj_qkvz
+    # in CUDA graphs (layers without LoRA on in_proj_ba).
+    "VLLM_GDN_BA_OVERLAP_MARLIN": lambda: (
+        os.environ.get("VLLM_GDN_BA_OVERLAP_MARLIN", "0") == "1"
+    ),
+    # Qwen4: compute the shared expert's gate logit inside the shared gate_up
+    # MXFP8 GEMV (needs VLLM_MXFP8_SMALL_M_GEMV). Changes the gate's fp32
+    # summation order versus the cuBLAS GEMV.
+    "VLLM_QWEN4_FUSED_SHARED_GATE": lambda: (
+        os.environ.get("VLLM_QWEN4_FUSED_SHARED_GATE", "0") == "1"
     ),
     # Waiting requests per step that may pass a head-of-queue request that
     # does not fit in the free KV blocks. 0 keeps strict queue order.
