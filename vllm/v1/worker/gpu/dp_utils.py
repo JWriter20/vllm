@@ -239,6 +239,7 @@ def dispatch_cg_and_sync_dp(
     max_query_len: int | None = None,
     need_eager: bool = False,
     num_active_loras: int = 0,
+    lora_narrow: bool = False,
     parallel_config: ParallelConfig | None = None,
     allow_ubatching: bool = False,
     uniform_decode: bool = False,
@@ -270,6 +271,8 @@ def dispatch_cg_and_sync_dp(
         need_eager: Force `CUDAGraphMode.NONE` instead of dispatching.
         num_active_loras: Active LoRA count for this rank. Does not need
             cross-rank agreement; it never changes a bucket's token count.
+        lora_narrow: Every active adapter fits in VLLM_LORA_NARROW_MODULES.
+            Ignored when `dp_size` is above 1.
         parallel_config: Only needed for FT coordination and to decide whether
             to microbatch, so callers that do neither can leave it out.
         allow_ubatching: Whether this rank's batch may be split into
@@ -290,6 +293,8 @@ def dispatch_cg_and_sync_dp(
         dispatch to reuse. It is None when `dp_size` is 1 or no rank has work.
 
     """
+    # DP padding re-dispatches without it, so ranks under DP run all layers.
+    lora_narrow = lora_narrow and dp_size == 1
     reuse_eager = dp_sync_state is not None and dp_sync_state.eager
 
     if need_eager or reuse_eager:
@@ -298,6 +303,7 @@ def dispatch_cg_and_sync_dp(
             num_tokens=num_tokens,
             num_reqs=num_reqs,
             num_active_loras=num_active_loras,
+            lora_narrow=lora_narrow,
         )
     else:
         assert cudagraph_manager is not None, (
@@ -309,6 +315,7 @@ def dispatch_cg_and_sync_dp(
             num_tokens,
             dp_sync_state.uniform_token_count if dp_sync_state else uniform_token_count,
             num_active_loras=num_active_loras,
+            lora_narrow=lora_narrow,
             max_query_len=(
                 dp_sync_state.max_query_len if dp_sync_state else max_query_len
             ),
@@ -329,6 +336,7 @@ def dispatch_cg_and_sync_dp(
                 num_tokens=num_tokens,
                 num_reqs=num_reqs,
                 num_active_loras=num_active_loras,
+                lora_narrow=lora_narrow,
                 num_ubatches=get_num_ubatches(parallel_config),
             )
         return batch_desc, None

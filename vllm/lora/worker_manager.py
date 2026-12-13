@@ -229,6 +229,20 @@ class WorkerLoRAManager:
         if mapping is not None:
             self._adapter_manager.set_adapter_mapping(mapping)
 
+    @property
+    def has_narrow_modules(self) -> bool:
+        return self._adapter_manager.has_narrow_modules
+
+    def is_narrow(self, requests: set[LoRARequest]) -> bool:
+        """Whether these requests' adapters fit in VLLM_LORA_NARROW_MODULES."""
+        # An in-place load replaces the weights after this answer is used.
+        return not any(r.load_inplace for r in requests) and (
+            self._adapter_manager.is_narrow(r.lora_int_id for r in requests)
+        )
+
+    def set_lora_narrow(self, narrow: bool) -> None:
+        self._adapter_manager.set_lora_narrow(narrow)
+
     def supports_tower_connector_lora(self) -> bool:
         return (
             self._adapter_manager.supports_mm

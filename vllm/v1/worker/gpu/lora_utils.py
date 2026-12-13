@@ -61,12 +61,15 @@ def get_num_active_loras_for_dispatch(
 def create_lora_capture_hook(
     lora_config: "LoRAConfig | None",
     runner: Any,
-) -> Callable[[int, int, int], None] | None:
+) -> Callable[[int, int, int, bool], None] | None:
     """Create a hook to set up LoRA state before each cudagraph capture."""
     if lora_config is None:
         return None
 
-    def hook(num_active_loras: int, num_reqs: int, num_tokens: int) -> None:
+    def hook(
+        num_active_loras: int, num_reqs: int, num_tokens: int, lora_narrow: bool
+    ) -> None:
+        runner.lora_manager.set_lora_narrow(lora_narrow)
         # Match InputBatch.make_dummy: distribute the remainder evenly so no
         # dummy request exceeds ceil(num_tokens / num_reqs) tokens.
         num_scheduled = np.full(num_reqs, num_tokens // num_reqs, dtype=np.int32)

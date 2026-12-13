@@ -51,6 +51,10 @@ class BatchDescriptor:
     (like fused_moe_lora) whose grid size depends on num_active_loras
     to be properly captured.
     """
+    lora_narrow: bool = False
+    """
+    True if LoRA runs only on the VLLM_LORA_NARROW_MODULES layers.
+    """
 
 
 def _compute_sp_num_tokens(

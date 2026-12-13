@@ -123,6 +123,9 @@ class PunicaWrapperBase(PunicaWrapperABC):
     Multi-LoRA, and to provide the interface for the punica.
     """
 
+    # The current batch runs LoRA on the VLLM_LORA_NARROW_MODULES layers only.
+    lora_narrow = False
+
     def __init__(
         self,
         max_num_batched_tokens: int,

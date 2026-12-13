@@ -839,6 +839,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.decode_query_len
             ),
             lora_capture_cases=self.lora_capture_cases,
+            capture_narrow_lora=(
+                self.lora_config is not None and self.lora_manager.has_narrow_modules
+            ),
             varlen_decode=self.adaptive_verification is not None,
             ubatch_runner=self.ubatch_runner,
         )
@@ -1951,11 +1954,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
         num_active_loras = 0
+        lora_narrow = False
         if self.lora_config:
             req_ids = list(scheduler_output.num_scheduled_tokens.keys())
             num_active_loras = get_num_active_loras_for_dispatch(
                 self.lora_config, self.lora_state, req_ids, dummy_run
             )
+            if num_active_loras > 0 and not dummy_run:
+                lora_narrow = self.lora_manager.is_narrow(
+                    self.lora_state.get_activate_loras(req_ids)
+                )
 
         skip_compiled = False
         if self.is_encoder_decoder and scheduler_output.scheduled_encoder_inputs:
@@ -1974,6 +1982,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             max_query_len=max_query_len,
             need_eager=is_profile or skip_compiled,
             num_active_loras=num_active_loras,
+            lora_narrow=lora_narrow,
             parallel_config=self.parallel_config,
             allow_ubatching=(
                 self.ubatch_runner is not None and not skip_attn_for_dummy_run
@@ -1981,6 +1990,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_decode=uniform_tok_count == self.decode_query_len,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
+
+        if self.lora_config:
+            # From the graph key, so that the layers skipped in eager code are
+            # those the graph was captured without.
+            self.lora_manager.set_lora_narrow(batch_desc.lora_narrow)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -2229,6 +2243,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
                 num_active_loras=batch_desc.num_active_loras,
+                lora_narrow=batch_desc.lora_narrow,
             )
 
             with set_forward_context(
