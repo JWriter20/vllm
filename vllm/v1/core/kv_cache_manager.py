@@ -185,6 +185,13 @@ class KVCacheManager:
             for manager in self.coordinator.single_type_managers:
                 if isinstance(manager, MambaManager):
                     manager.shared_prefix_checkpoint = True
+                elif (
+                    type(manager) is FullAttentionManager
+                    and not enable_kv_cache_events
+                ):
+                    # KV-event consumers track one key per
+                    # block (plus the prompt tail), so keep that rule.
+                    manager.caches_interior_boundaries = True
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
         # Called when an allocation is short; returns True only if it can now proceed.

@@ -595,6 +595,35 @@ class BlockPool:
             )
         return block_hash_with_group_id
 
+    def cache_interior_boundaries(
+        self,
+        request: Request,
+        block: KVCacheBlock,
+        block_start: int,
+        kv_cache_group_id: int,
+    ) -> None:
+        """Key an already cached block at each hash boundary below its own.
+
+        Attention KV is per token, so a block valid up to its primary hash is
+        also valid up to every earlier boundary. The extra keys live and die
+        with the block and emit no KV events.
+        """
+        if block.is_null or block.block_hash_num_tokens is None:
+            return
+        for num_tokens in range(
+            block_start + self.hash_block_size,
+            block.block_hash_num_tokens,
+            self.hash_block_size,
+        ):
+            self._insert_block_hash(
+                make_block_hash_with_group_id(
+                    self._get_partial_block_hash(request, num_tokens),
+                    kv_cache_group_id,
+                ),
+                block,
+                num_tokens=None,
+            )
+
     def _get_partial_block_hash(
         self,
         request: Request,
