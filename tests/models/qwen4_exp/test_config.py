@@ -629,3 +629,42 @@ def test_qwen4_exp_dspark_config_and_aux_hidden_states(
         model.start_layer, model.end_layer = 1, 2
         model._set_aux_hidden_state_layers((0, 1, 2))
         assert model.aux_hidden_state_slot_keys() == (("aux_hidden_states_0",), ())
+
+
+@pytest.mark.parametrize(
+    ("draft_hf_config", "expected"),
+    [
+        (None, "hc_mean"),
+        (SimpleNamespace(), "hc_mean"),
+        (SimpleNamespace(specforge_artifact={"format": "sglang"}), "block_input"),
+        (
+            SimpleNamespace(
+                specforge_artifact={"format": "sglang"}, aux_hidden_state="hc_mean"
+            ),
+            "hc_mean",
+        ),
+        (SimpleNamespace(aux_hidden_state="block_input"), "block_input"),
+    ],
+)
+def test_qwen4_exp_aux_hidden_state_source(draft_hf_config, expected) -> None:
+    from vllm.models.qwen4_exp.common.hyperconnection import (
+        resolve_aux_hidden_state_source,
+    )
+
+    spec_config = (
+        None
+        if draft_hf_config is None
+        else SimpleNamespace(
+            draft_model_config=SimpleNamespace(hf_config=draft_hf_config)
+        )
+    )
+    vllm_config = SimpleNamespace(speculative_config=spec_config)
+    assert resolve_aux_hidden_state_source(vllm_config) == expected
+
+    vllm_config.speculative_config = SimpleNamespace(
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(aux_hidden_state="hc_last")
+        )
+    )
+    with pytest.raises(ValueError, match="aux_hidden_state source"):
+        resolve_aux_hidden_state_source(vllm_config)

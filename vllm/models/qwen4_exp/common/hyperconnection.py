@@ -38,6 +38,36 @@ from torch import nn
 from vllm.config import VllmConfig
 
 
+def resolve_aux_hidden_state_source(vllm_config: VllmConfig) -> str:
+    """Which hidden state a Qwen4Exp target hands an aux-hidden-state drafter.
+
+    - `"hc_mean"`: the mean of the `hc_count` HC streams after layer `L - 1`.
+    - `"block_input"`: the HC-contracted input of layer `L` (the output of
+      `attn_hyper_connection.mix` / `combine_and_mix`, after PLE).
+
+    A draft config's top-level `aux_hidden_state` field wins. Without one,
+    drafters exported by SpecForge for SGLang (their config carries
+    `specforge_artifact`, e.g. RadixArk/Qwen4-35B-A3B-Dflash2) were trained on
+    SGLang's capture of the layer input, so they default to `"block_input"`;
+    every other drafter defaults to `"hc_mean"`.
+    """
+    spec_config = vllm_config.speculative_config
+    draft_model_config = getattr(spec_config, "draft_model_config", None)
+    draft_hf_config = getattr(draft_model_config, "hf_config", None)
+    source = getattr(draft_hf_config, "aux_hidden_state", None)
+    if not source:
+        exported_by_specforge = (
+            getattr(draft_hf_config, "specforge_artifact", None) is not None
+        )
+        source = "block_input" if exported_by_specforge else "hc_mean"
+    if source not in ("hc_mean", "block_input"):
+        raise ValueError(
+            f"Unsupported Qwen4Exp aux_hidden_state source: {source!r}. "
+            "Expected 'hc_mean' or 'block_input'."
+        )
+    return source
+
+
 def is_hc_sequence_parallel_enabled(vllm_config: VllmConfig) -> bool:
     """Enable GR/PLE SP explicitly or automatically with sequence-parallel MoE."""
     parallel_config = vllm_config.parallel_config
