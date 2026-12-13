@@ -1548,25 +1548,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         The RMSNormGated + quant sequence is eligible for fusion
         by the compilation pass when fuse_norm_quant is enabled.
         """
-        norm = self.norm
-        if (
-            norm.activation in ("silu", "sigmoid")
-            and norm.norm_before_gate
-            and norm.bias is None
-            and norm.weight.numel() == core_attn_out.shape[-1]
-            and core_attn_out.is_contiguous()
-        ):
-            output = fused_mxfp8_linear(
-                self.out_proj,
-                core_attn_out.flatten(-2),
-                z=z.flatten(-2),
-                norm_weight=norm.weight,
-                eps=norm.eps,
-                gate=norm.activation,
-            )
-            if output is not None:
-                return output
-        core_attn_out = norm(core_attn_out, z)
+        core_attn_out = self.norm(core_attn_out, z)
         output, _ = self.out_proj(core_attn_out.flatten(-2))
         return output
 
@@ -1648,8 +1630,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         qkvz_in = hidden_states if qkvz_input is None else qkvz_input
         fused = None
         if envs.VLLM_GDN_FUSED_BA_PROJ and qkvz_input is None:
-            # in_proj_ba as extra rows of the qkvz GEMV: Marlin's W8A16
-            # precision, only the fp32 summation order differs.
             fused = fused_mxfp8_linear(
                 self.in_proj_qkvz, hidden_states, extra_linear=self.in_proj_ba
             )
