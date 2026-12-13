@@ -201,6 +201,7 @@ if TYPE_CHECKING:
     VLLM_USE_BREAKABLE_CUDAGRAPH: bool = False
     VLLM_KV_CACHE_MARGIN_GIB: float | None = None
     VLLM_SCHED_HOL_SKIP: int = 0
+    VLLM_PREFIX_CACHE_REUSE_CREDITS: int = 0
     VLLM_LORA_CPU_METADATA: bool = False
     VLLM_LORA_FUSED_SMALL: bool = False
     VLLM_SCHED_HOL_SKIP_MAX_AGE_S: float = 5.0
@@ -828,6 +829,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Waiting requests per step that may pass a head-of-queue request that
     # does not fit in the free KV blocks. 0 keeps strict queue order.
     "VLLM_SCHED_HOL_SKIP": lambda: int(os.environ.get("VLLM_SCHED_HOL_SKIP", "0")),
+    # Times prefix-cache eviction may pass over a block that was hit: each hit
+    # earns one pass, up to this many. 0 keeps plain LRU.
+    "VLLM_PREFIX_CACHE_REUSE_CREDITS": lambda: int(
+        os.environ.get("VLLM_PREFIX_CACHE_REUSE_CREDITS", "0")
+    ),
     # A blocked head that has waited longer than this is not passed.
     "VLLM_SCHED_HOL_SKIP_MAX_AGE_S": lambda: float(
         os.environ.get("VLLM_SCHED_HOL_SKIP_MAX_AGE_S", "5")
