@@ -16,6 +16,7 @@ from vllm.lora.utils import (
     parse_fine_tuned_lora_name,
 )
 from vllm.model_executor.models.utils import WeightsMapper
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.utils.torch_utils import PIN_MEMORY
 
 
@@ -143,6 +144,10 @@ class LoRAModel:
                 expert_suffix = module_name[expert_idx + 1 :]
                 if expert_suffix not in expected_lora_modules:
                     unexpected_modules.append(module_name)
+                elif get_offloader().caches_experts:
+                    unexpected_modules.append(
+                        f"{module_name} (experts are offloaded: --expert-cache-gb)"
+                    )
 
             elif base_name not in expected_lora_modules and base_name not in (
                 peft_helper.modules_to_save or ()

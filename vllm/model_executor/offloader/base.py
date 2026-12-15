@@ -8,6 +8,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Generator
 from typing import TYPE_CHECKING
 
+import torch
 import torch.nn as nn
 
 import vllm.envs as envs
@@ -59,6 +60,15 @@ class BaseOffloader(ABC):
     stack (e.g. `PrefetchOffloader`, which schedules prefetches over a
     circular layer stack) must keep this `False`.
     """
+
+    caches_experts: bool = False
+    """Whether routed experts run from a GPU cache (`ExpertCacheOffloader`)."""
+
+    def empty_host_like(
+        self, tensor: torch.Tensor, pin_memory: bool = True
+    ) -> torch.Tensor:
+        """Uninitialized host memory for an offloaded tensor."""
+        return torch.empty_like(tensor, device="cpu", pin_memory=pin_memory)
 
     @abstractmethod
     def wrap_modules(
@@ -146,12 +156,20 @@ def create_offloader(offload_config: "OffloadConfig") -> BaseOffloader:
     selects prefetch if `offload_group_size > 0`, UVA if
     `cpu_offload_gb > 0`, otherwise noop.
     """
+    from vllm.model_executor.offloader.expert_cache import ExpertCacheOffloader
     from vllm.model_executor.offloader.prefetch import PrefetchOffloader
     from vllm.model_executor.offloader.uva import UVAOffloader
 
     backend = offload_config.offload_backend
     uva = offload_config.uva
     prefetch = offload_config.prefetch
+    experts = offload_config.experts
+
+    if experts.expert_cache_gb > 0:
+        return ExpertCacheOffloader(
+            cache_bytes=int(experts.expert_cache_gb * 1024**3),
+            directory=experts.expert_offload_dir,
+        )
 
     if backend == "auto":
         if prefetch.offload_group_size > 0:

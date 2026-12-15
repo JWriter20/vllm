@@ -1301,6 +1301,17 @@ class VllmConfig:
             if fallback_mode == CUDAGraphMode.NONE:
                 compilation_config.max_cudagraph_capture_size = 0
                 compilation_config.cudagraph_capture_sizes = []
+        if (
+            self.offload_config.experts.expert_cache_gb > 0
+            and compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+            and not breakable_cudagraph_enabled
+        ):
+            # Which experts to copy is decided on the host between two layers, so
+            # graphs have to be breakable there.
+            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            logger.warning_once(
+                "Expert offload needs breakable CUDA graphs; running without graphs."
+            )
 
     def _post_init_kv_transfer_config(self) -> None:
         """Update KVTransferConfig based on top-level configs in VllmConfig.

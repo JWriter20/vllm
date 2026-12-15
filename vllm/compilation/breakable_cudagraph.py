@@ -72,7 +72,9 @@ def _weak_ref_capture_arg(arg: Any) -> Any:
     return weak_ref_tensor(arg)
 
 
-def eager_break_during_capture(fn: F) -> F:
+def eager_break_during_capture(
+    fn: F | None = None, *, in_full_graphs: bool = False
+) -> Any:
     """Decorator that turns a custom-op Python kernel into a "break point"
     for the breakable cudagraph capture.
 
@@ -96,6 +98,9 @@ def eager_break_during_capture(fn: F) -> F:
     `@eager_break_during_capture` *inside* such a decorator would
     record those side effects into the graph and hang on replay.
 
+    With `in_full_graphs`, it is a break point in FULL graphs too. It is for
+    work that the host has to do, which no graph can contain.
+
     The correct order is::
 
         @eager_break_during_capture   # outermost
@@ -103,6 +108,10 @@ def eager_break_during_capture(fn: F) -> F:
         def unified_attention_with_output(...):
             ...
     """
+    if fn is None:
+        return functools.partial(
+            eager_break_during_capture, in_full_graphs=in_full_graphs
+        )
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -111,7 +120,7 @@ def eager_break_during_capture(fn: F) -> F:
             return fn(*args, **kwargs)
         if not capture._capturing:
             return fn(*args, **kwargs)
-        if is_forward_context_available():
+        if not in_full_graphs and is_forward_context_available():
             mode = get_forward_context().cudagraph_runtime_mode
             if mode == CUDAGraphMode.FULL:
                 return fn(*args, **kwargs)

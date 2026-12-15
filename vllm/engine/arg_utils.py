@@ -46,6 +46,7 @@ from vllm.config import (
     EncoderCacheManagerConfig,
     EngramConfig,
     EPLBConfig,
+    ExpertOffloadConfig,
     FaultToleranceConfig,
     KernelConfig,
     KVEventsConfig,
@@ -595,6 +596,8 @@ class EngineArgs:
     offload_backend: OffloadBackend = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
+    expert_cache_gb: float = ExpertOffloadConfig.expert_cache_gb
+    expert_offload_dir: str | None = ExpertOffloadConfig.expert_offload_dir
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
     offload_prefetch_step: int = PrefetchOffloadConfig.offload_prefetch_step
@@ -1516,6 +1519,13 @@ class EngineArgs:
         offload_group.add_argument("--cpu-offload-gb", **uva_kwargs["cpu_offload_gb"])
         offload_group.add_argument(
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
+        )
+        expert_kwargs = get_kwargs(ExpertOffloadConfig)
+        offload_group.add_argument(
+            "--expert-cache-gb", **expert_kwargs["expert_cache_gb"]
+        )
+        offload_group.add_argument(
+            "--expert-offload-dir", **expert_kwargs["expert_offload_dir"]
         )
         offload_group.add_argument(
             "--offload-group-size",
@@ -2973,6 +2983,10 @@ class EngineArgs:
                 offload_num_in_group=self.offload_num_in_group,
                 offload_prefetch_step=self.offload_prefetch_step,
                 offload_params=self.offload_params,
+            ),
+            experts=ExpertOffloadConfig(
+                expert_cache_gb=self.expert_cache_gb,
+                expert_offload_dir=self.expert_offload_dir,
             ),
         )
 

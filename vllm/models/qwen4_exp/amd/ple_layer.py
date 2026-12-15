@@ -47,6 +47,9 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEPinnedHostEmbedding,
 )
 from ..common.ops.ple import ple_conv, ple_gate, ple_ngram_ids
+from ..nvidia.ngram_embedding import (
+    Qwen4ExpNGramEmbedding as Qwen4ExpStagedNGramEmbedding,
+)
 
 logger = init_logger(__name__)
 
@@ -433,12 +436,20 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         )
         self.num_spec_tokens = vllm_config.num_speculative_tokens
         self.activation = "silu"
-        self.ple_embedding: nn.Module = Qwen4ExpNGramEmbedding(
+        engram_config = vllm_config.engram_config
+        # The host-staged table of the NVIDIA model has nothing specific to CUDA.
+        self.stages_host_rows = engram_config is not None and engram_config.disk_offload
+        embedding_cls = (
+            Qwen4ExpStagedNGramEmbedding
+            if self.stages_host_rows
+            else Qwen4ExpNGramEmbedding
+        )
+        self.ple_embedding: nn.Module = embedding_cls(
             config,
             int(config.ple_embed_dim),
             self.ple_dense_layer_id,
             vllm_config.scheduler_config.max_num_batched_tokens,
-            f"{prefix}.ple_embedding",
+            prefix=f"{prefix}.ple_embedding",
             data_parallel_rank=vllm_config.parallel_config.data_parallel_rank,
             quant_config=quant_config,
             params_dtype=model_config.dtype,
@@ -739,7 +750,11 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
                 f"token length, got {input_ids.shape[0]} and "
                 f"{hidden_states.shape[0]}"
             )
-        embeddings = self.ple_embedding(input_ids, query_start_loc, ngram_context)
+        ngram_inputs = (input_ids, query_start_loc, ngram_context)
+        if self.stages_host_rows:
+            embeddings = self.ple_embedding(hidden_states, *ngram_inputs)
+        else:
+            embeddings = self.ple_embedding(*ngram_inputs)
         embeddings = self.ple_embedding.ngram_embedding.dequantize(
             embeddings, hidden_states.dtype
         )

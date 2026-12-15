@@ -35,6 +35,7 @@ from vllm.utils.math_utils import cdiv
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
+    from vllm.model_executor.offloader.expert_cache import ExpertCacheOffloader
 
 
 logger = init_logger(__name__)
@@ -89,6 +90,10 @@ class RoutedExperts(PluggableLayer):
 
     # Hash-routing table, owned by the gate.
     hash_indices_table: torch.Tensor | None = None
+
+    # Set when the experts run from a GPU cache (`--expert-cache-gb`).
+    expert_cache: "ExpertCacheOffloader | None" = None
+    expert_cache_index: int = -1
 
     def __init__(
         self,
@@ -1454,6 +1459,12 @@ class RoutedExperts(PluggableLayer):
     # Execution
     #
 
+    def expert_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """The two weight tensors, whose names depend on the quant method."""
+        if hasattr(self, "w13_qweight"):
+            return self.w13_qweight, self.w2_qweight
+        return self.w13_weight, self.w2_weight
+
     def forward_modular(
         self,
         x: torch.Tensor,
@@ -1480,6 +1491,9 @@ class RoutedExperts(PluggableLayer):
 
         """
         assert not self.quant_method.is_monolithic
+
+        if self.expert_cache is not None:
+            return self.expert_cache.run(self, x, topk_weights, topk_ids)
 
         # Modular kernels use pre-computed routing
         return self.quant_method.apply(

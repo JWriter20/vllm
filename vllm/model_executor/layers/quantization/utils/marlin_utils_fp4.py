@@ -45,13 +45,12 @@ def _nvfp4_compute_scale_factor(
     if a_dtype is not None and a_dtype == torch.half:
         return 1.0
 
-    ws_float = marlin_scales.float() * (2**7)
-    nonzero_mask = ws_float > 0
-    if nonzero_mask.any():
-        max_val = ws_float[nonzero_mask].max()
-        if max_val < 448 * (2**7):
-            sf = (448 * (2**7) / max_val).log2().floor().exp2()
-            return sf.item()
+    # No float copy or mask of the scales: for the experts of a MoE layer they
+    # would be several times the size of the scales themselves.
+    max_val = marlin_scales.max().float() * (2**7)
+    if 0 < max_val < 448 * (2**7):
+        sf = (448 * (2**7) / max_val).log2().floor().exp2()
+        return sf.item()
     return 1.0
 
 

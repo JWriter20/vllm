@@ -33,6 +33,7 @@ from vllm.config.model import (
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.offload import (
+    ExpertOffloadConfig,
     OffloadBackend,
     OffloadConfig,
     PrefetchOffloadConfig,
@@ -122,6 +123,7 @@ __all__ = [
     "OffloadBackend",
     "OffloadConfig",
     "PrefetchOffloadConfig",
+    "ExpertOffloadConfig",
     "UVAOffloadConfig",
     # From vllm.config.parallel
     "EPLBConfig",

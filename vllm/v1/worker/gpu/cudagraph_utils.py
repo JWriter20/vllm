@@ -3,8 +3,8 @@
 import gc
 import itertools
 from collections import defaultdict
-from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
-from contextlib import ExitStack
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from itertools import groupby, product
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -14,6 +14,7 @@ import torch.nn as nn
 from tqdm import tqdm
 
 from vllm.compilation.breakable_cudagraph import (
+    BreakableCUDAGraphCapture,
     BreakableCUDAGraphWrapper,
     is_breakable_cudagraph_enabled,
 )
@@ -204,7 +205,9 @@ class CudaGraphManager:
         # dispatch() is a plain dict lookup instead of a per-call bisect.
         self._lora_dispatch_map, self._max_lora_case = self._build_lora_dispatch_map()
 
-        self.graphs: dict[BatchExecutionDescriptor, torch.cuda.CUDAGraph] = {}
+        self.graphs: dict[
+            BatchExecutionDescriptor, torch.cuda.CUDAGraph | BreakableCUDAGraphCapture
+        ] = {}
         self.pool = current_platform.get_global_graph_pool() if cudagraph_mode else None
         # The stream of the last capture; graphs replayed inside these ones (in
         # their eager breaks) can capture on it to share the pool's free blocks.
@@ -471,6 +474,23 @@ class CudaGraphManager:
             return self.ubatch_runner.capture_stream
         return current_stream()
 
+    @contextmanager
+    def _capture_full_graph(
+        self, pool: Any, stream: torch.cuda.Stream
+    ) -> Iterator[torch.cuda.CUDAGraph | BreakableCUDAGraphCapture]:
+        if get_offloader().caches_experts:
+            # One graph but for the host's part in copying experts.
+            torch.accelerator.synchronize()
+            with (
+                torch.cuda.stream(stream),
+                BreakableCUDAGraphCapture(pool=pool) as capture,
+            ):
+                yield capture
+            return
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool, stream=stream):
+            yield graph
+
     @torch.inference_mode()
     def capture(
         self,
@@ -536,7 +556,6 @@ class CudaGraphManager:
                         assert desc not in self.graphs, (
                             f"Graph already captured for {desc}"
                         )
-                        graph = torch.cuda.CUDAGraph()
                         # Sync offloader's copy stream before capture.
                         # Ensure any pre-capture prefetches from offloader are complete.
                         get_offloader().sync_prev_onload()
@@ -545,9 +564,9 @@ class CudaGraphManager:
                             free_before = torch.accelerator.get_memory_info()[0]
                         with (
                             capture_pool(self.pool, self.vllm_config) as pool,
-                            torch.cuda.graph(
-                                graph, pool, stream=self._capture_stream(desc)
-                            ),
+                            self._capture_full_graph(
+                                pool, self._capture_stream(desc)
+                            ) as graph,
                         ):
                             forward_fn(CUDAGraphMode.FULL)
                             # Join offloader's copy stream after forward to avoid

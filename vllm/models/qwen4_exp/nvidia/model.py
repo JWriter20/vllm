@@ -75,6 +75,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     spec_decode_needs_target_embed,
 )
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_padding_mask,
@@ -195,8 +196,13 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
         )
         if self.defer_shared_add:
             assert self.shared_expert is not None
+            # Offloaded experts end the CUDA graph segment while the routed
+            # experts run, and a segment cannot end with work on two streams.
             self._shared_stream = (
-                None if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM else aux_stream()
+                None
+                if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM
+                or get_offloader().caches_experts
+                else aux_stream()
             )
             self._shared_events = (torch.cuda.Event(), torch.cuda.Event())
         if self.replicate_shared_expert and not self.is_sequence_parallel:
@@ -544,6 +550,8 @@ class Qwen4ExpModel(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size, config.hidden_size
             )
+            if get_offloader().caches_experts:
+                get_offloader().wrap_embedding(self.embed_tokens)
         else:
             self.embed_tokens = PPMissingLayer()
 

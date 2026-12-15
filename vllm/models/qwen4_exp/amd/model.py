@@ -69,6 +69,7 @@ from vllm.model_executor.models.utils import (
     maybe_prefix,
     spec_decode_needs_target_embed,
 )
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.models.common.ops.sequence_parallel import (
     sp_all_gather,
     sp_reduce_scatter,
@@ -421,6 +422,8 @@ class Qwen4ExpModel(nn.Module):
             self.embed_tokens = VocabParallelEmbedding(
                 self.vocab_size, config.hidden_size
             )
+            if get_offloader().caches_experts:
+                get_offloader().wrap_embedding(self.embed_tokens)
         else:
             self.embed_tokens = PPMissingLayer()
 

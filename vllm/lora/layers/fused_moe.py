@@ -23,6 +23,7 @@ from vllm.model_executor.layers.fused_moe.modular_kernel import (
     FusedMoEKernelModularImpl,
 )
 from vllm.model_executor.layers.quantization.utils.ocp_mx_utils import OCP_MX_BLOCK_SIZE
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import round_up
 
@@ -498,6 +499,9 @@ class FusedMoEWithLoRA(BaseLayerWithLoRA):
     ) -> bool:
         """Returns True if the layer can be replaced by this LoRA layer."""
         # source_layer is MoERunner
+        if get_offloader().caches_experts:
+            # The experts in GPU memory change from step to step.
+            return False
         moe_cls = maybe_get_oot_by_class(MoERunner)
         return isinstance(source_layer, moe_cls) and len(packed_modules_list) == 2
 
@@ -660,5 +664,8 @@ class FusedMoE3DWithLoRA(FusedMoEWithLoRA):
     ) -> bool:
         """Returns True if the layer can be replaced by this LoRA layer."""
         # source_layer is MoERunner
+        if get_offloader().caches_experts:
+            # The experts in GPU memory change from step to step.
+            return False
         moe_cls = maybe_get_oot_by_class(MoERunner)
         return isinstance(source_layer, moe_cls) and len(packed_modules_list) == 1

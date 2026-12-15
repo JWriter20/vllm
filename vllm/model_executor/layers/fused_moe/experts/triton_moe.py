@@ -433,6 +433,9 @@ class TritonExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             expert_map is not None
             and self._lora_context is None
             and not a2_scale_is_global
+            # It counts tokens per local expert, for `global_num_experts` at
+            # most. A pool of cached experts holds those of other layers too.
+            and w1.shape[0] <= global_num_experts
         )
 
         # Include fused shared-expert rows while preserving EP remapping.

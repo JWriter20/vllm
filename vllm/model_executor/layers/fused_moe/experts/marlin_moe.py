@@ -306,9 +306,12 @@ def fused_marlin_moe(
     assert num_bits in [4, 8]
     assert topk_weights.dtype == torch.float32
 
+    # `expert_map` points into a pool that holds experts of other layers too.
+    is_pool = global_num_experts != -1 and global_num_experts < E
     if global_num_experts == -1:
         global_num_experts = E
     else:
+        E = min(E, global_num_experts)
         # Set M to estimated valid tokens per rank
         M = math.ceil(M * E / global_num_experts)
 
@@ -323,7 +326,8 @@ def fused_marlin_moe(
         block_size_m,
         global_num_experts,
         expert_map,
-        ignore_invalid_experts=True,
+        # This counts tokens per local expert, for `global_num_experts` at most.
+        ignore_invalid_experts=not is_pool,
     )
 
     assert activation is not None

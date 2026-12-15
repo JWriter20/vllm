@@ -77,6 +77,26 @@ class PrefetchOffloadConfig:
 
 
 @config
+class ExpertOffloadConfig:
+    """Configuration for running mixture-of-experts models from a GPU cache of
+    experts, with all routed experts in host memory or on disk."""
+
+    expert_cache_gb: float = Field(default=0, ge=0)
+    """GPU memory in GiB for routed experts. Above 0, all routed experts are
+    kept in host memory and only the most used ones on the GPU; the others are
+    copied there when a step routes to them. Default is 0 (disabled). The rest
+    of the model stays on the GPU, and LoRA adapters work on every module but
+    the routed experts. Larger is faster; it must hold at least one token's
+    experts for one layer."""
+
+    expert_offload_dir: str | None = None
+    """With `expert_cache_gb`: keep the routed experts in files in this
+    directory instead of pinned host memory. The page cache then holds as many
+    as free memory allows and the others are read from disk. Use a directory on
+    a fast local SSD; the files are deleted when the server exits."""
+
+
+@config
 class OffloadConfig:
     """Configuration for model weight offloading to reduce GPU memory usage."""
 
@@ -94,9 +114,24 @@ class OffloadConfig:
     prefetch: PrefetchOffloadConfig = Field(default_factory=PrefetchOffloadConfig)
     """Parameters for prefetch offloading backend."""
 
+    experts: ExpertOffloadConfig = Field(default_factory=ExpertOffloadConfig)
+    """Parameters for the GPU cache of routed experts."""
+
     @model_validator(mode="after")
     def validate_offload_config(self) -> "OffloadConfig":
         """Validate offload configuration constraints."""
+        if self.experts.expert_cache_gb > 0:
+            if (
+                self.offload_backend != "auto"
+                or self.uva.cpu_offload_gb > 0
+                or self.prefetch.offload_group_size > 0
+            ):
+                raise ValueError(
+                    "expert_cache_gb cannot be combined with cpu_offload_gb or "
+                    "offload_group_size"
+                )
+        elif self.experts.expert_offload_dir is not None:
+            raise ValueError("expert_offload_dir needs expert_cache_gb")
         if self.offload_backend == "prefetch" or self.prefetch.offload_group_size > 0:
             if self.prefetch.offload_num_in_group > self.prefetch.offload_group_size:
                 raise ValueError(

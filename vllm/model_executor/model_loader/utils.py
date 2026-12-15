@@ -28,6 +28,7 @@ from vllm.model_executor.model_loader.reload import record_metadata_for_reloadin
 from vllm.model_executor.model_loader.weight_tying import maybe_retie_word_embeddings
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 from vllm.model_executor.models.interfaces import SupportsQuant
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.model_executor.utils import (
     is_weights_pre_processed,
     weights_already_processed,
@@ -244,9 +245,11 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
         # Restore the CPU-resident parameters, ignoring new parameters.
         for name, p in module.named_parameters():
             if name in cpu_params:
-                p.data = torch.empty_like(
-                    p.data, device="cpu", pin_memory=use_pin_memory
-                ).copy_(p.data)
+                p.data = (
+                    get_offloader()
+                    .empty_host_like(p.data, pin_memory=use_pin_memory)
+                    .copy_(p.data)
+                )
 
             # parameter is UVA offloaded, but was replaced with a new device tensor
             # re-offload it to CPU using UVA

@@ -13,6 +13,12 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 from vllm.v1.worker.gpu.states import RequestState
 
+from ..nvidia.ngram_embedding import (
+    Qwen4ExpNGramEmbedding,
+    Qwen4ExpPLEHostStagedEmbedding,
+    stage_host_rows,
+)
+
 
 class Qwen4ExpModelState(MambaHybridModelState):
     """Add rollback-safe PLE n-gram context to the model inputs."""
@@ -36,6 +42,12 @@ class Qwen4ExpModelState(MambaHybridModelState):
         if self.ngram_context_len <= 0:
             raise ValueError("N-gram embedding requires context length >= 1.")
         self.ngram_eos_token_id = int(config.eos_token_id)
+        self.host_staged_modules = [
+            (module, module.ngram_embedding)
+            for module in model.modules()
+            if isinstance(module, Qwen4ExpNGramEmbedding)
+            and isinstance(module.ngram_embedding, Qwen4ExpPLEHostStagedEmbedding)
+        ]
         # PLE runs inside captured regions, so these buffers keep a fixed shape
         # and address as the active request count changes between replays.
         self.ngram_context = torch.full(
@@ -100,9 +112,14 @@ class Qwen4ExpModelState(MambaHybridModelState):
         # Unused capacity must be zero-length requests; the replay searches the
         # whole buffer at the request count it was captured with.
         buffer[num_reqs_padded + 1 :].fill_(input_batch.num_tokens)
+        ngram_context = self._prepare_ngram_context(input_batch, req_states)
+        if self.host_staged_modules:
+            stage_host_rows(
+                self.host_staged_modules, input_batch.input_ids, buffer, ngram_context
+            )
         model_inputs.update(
             query_start_loc=query_start_loc,
-            ngram_context=self._prepare_ngram_context(input_batch, req_states),
+            ngram_context=ngram_context,
         )
         return model_inputs
 

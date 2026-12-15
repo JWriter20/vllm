@@ -11,6 +11,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
+from vllm.model_executor.offloader.base import get_offloader
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     aux_stream,
@@ -71,7 +72,8 @@ class SharedExperts(torch.nn.Module):
         # debug purposes.
         # TODO: Remove this after more extensive testings with TP/DP
         # and other execution modes
-        if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM:
+        # Offloaded experts need a CUDA graph break while the stream would run.
+        if envs.VLLM_DISABLE_SHARED_EXPERTS_STREAM or get_offloader().caches_experts:
             logger.debug_once("Disabling MoE shared_experts cuda stream")
             self._stream = None
         else:
